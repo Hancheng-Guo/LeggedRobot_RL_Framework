@@ -6,6 +6,13 @@ from typing import Protocol
 
 class ScanRayProvider(Protocol):
 
+    num_envs: int
+    sim_dt: float
+
+    def get_scan_pose(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """World base position, scalar-first orientation and ordered foot positions."""
+        ...
+
     def resolve_scan_mounts(
         self,
         names: tuple[str, ...],

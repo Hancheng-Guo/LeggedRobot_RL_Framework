@@ -4,6 +4,7 @@ import torch
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 
+from ..frame_buffer import SensorFrameBuffer
 from ..state import SimulatorState
 from utils import CheckpointStateOwner
 
@@ -12,6 +13,7 @@ class BaseSimulatorStateTerm(CheckpointStateOwner, ABC):
 
     required_capabilities: frozenset[str] = frozenset()
     output_shapes: dict[str, tuple[int, ...]]
+    frame_buffer: SensorFrameBuffer | None = None
 
 
     def __init__(
@@ -20,6 +22,11 @@ class BaseSimulatorStateTerm(CheckpointStateOwner, ABC):
         **kwargs,
     ) -> None:
         self.name = name
+
+
+    def capture_frame(self) -> None:
+        """Collect a scheduled frame after the backend reaches its physics tick."""
+        raise NotImplementedError
 
 
     @abstractmethod

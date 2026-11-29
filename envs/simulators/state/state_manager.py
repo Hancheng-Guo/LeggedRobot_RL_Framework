@@ -1,5 +1,6 @@
 import torch
 from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any
 
@@ -54,6 +55,10 @@ class SimulatorStateManager(CheckpointStateManager):
         self.num_envs = num_envs
         self.terms: dict[str, BaseSimulatorStateTerm] = {}
         self._build_terms(context, model_context, terms, **term_dependencies)
+        self._timed_terms = [
+            (term, term.frame_buffer) for term in self.terms.values()
+            if term.frame_buffer is not None
+        ]
         self.model_context = replace(
             model_context,
             state_term_output_shapes={
@@ -84,6 +89,59 @@ class SimulatorStateManager(CheckpointStateManager):
                 )
             output_names.update(term.output_shapes)
             self.terms[name] = term
+
+
+    @property
+    def has_timed_terms(self) -> bool:
+        return bool(self._timed_terms)
+
+
+    def physics_batches(
+        self,
+        steps: int,
+    ) -> Iterator[int]:
+        """Advance physics up to each sensor deadline before taking its measurement."""
+
+        while steps:
+            batch = min(
+                (buffer.steps_until_capture for _, buffer in self._timed_terms),
+                default=steps,
+            )
+            batch = min(batch, steps)
+            yield batch
+            steps -= batch
+            for term, buffer in self._timed_terms:
+                if buffer.advance(batch):
+                    term.capture_frame()
+
+
+    def reset(
+        self,
+        env_ids: torch.Tensor | None,
+    ) -> None:
+        for _, buffer in self._timed_terms:
+            buffer.clear(env_ids)
+
+
+    @contextmanager
+    def reset_transaction(
+        self,
+        env_ids: torch.Tensor | None,
+    ) -> Iterator[None]:
+        """Retain only the rows that may change during this reset."""
+
+        rows = slice(None) if env_ids is None else env_ids
+        snapshots = [
+            (value, value[rows].clone())
+            for _, buffer in self._timed_terms
+            for value in buffer.tensors().values()
+        ]
+        try:
+            yield
+        except Exception:
+            for value, saved in snapshots:
+                value[rows] = saved
+            raise
 
 
     def assemble(

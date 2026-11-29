@@ -1,12 +1,14 @@
 import torch
 from math import cos, isfinite, radians, sqrt
 from typing import Any
+from collections.abc import Mapping
 
 from .base import BaseSimulatorStateTerm
 from .registry import register_simulator_state_term
+from ..frame_buffer import SensorFrameBuffer
 from ..state import SimulatorState
 from ...utils import ModelContext, GROUND_RAY_QUERY, ScanRayProvider
-from utils import RuntimeContext
+from utils import RuntimeContext, checkpoint_value
 
 
 @register_simulator_state_term
@@ -30,6 +32,7 @@ class FootTerrainScan(BaseSimulatorStateTerm):
         spacing: float = 0.12,
         layers: int = 4,
         max_distance: float = 2.0,
+        timing: Mapping[str, float] | None = None,
     ) -> None:
 
         super().__init__(name)
@@ -83,6 +86,28 @@ class FootTerrainScan(BaseSimulatorStateTerm):
             "max_distance": self.max_distance,
         }
         shape = (foot_count, self.point_count)
+        if timing is not None:
+            if not isinstance(timing, Mapping):
+                raise TypeError("foot_terrain_scan.timing must be a mapping.")
+            self.frame_buffer = SensorFrameBuffer(
+                simulator.num_envs,
+                context,
+                {
+                    "heights": (shape, context.dtype),
+                    "valid": (shape, torch.bool),
+                    "base_pos": ((3,), context.dtype),
+                    "quaternion": ((4,), context.dtype),
+                    "foot_pos": ((foot_count, 3), context.dtype),
+                },
+                sim_dt=simulator.sim_dt,
+                **timing,
+            )
+            self._measurement_contract["timing"] = {
+                "sim_dt": simulator.sim_dt,
+                "sample_dt": self.frame_buffer.sample_dt,
+                "delay": self.frame_buffer.delay,
+                "max_age": self.frame_buffer.max_age,
+            }
         self.output_shapes = {
             "foot_terrain_scan_heights": shape,
             "foot_terrain_scan_valid": shape,
@@ -95,11 +120,36 @@ class FootTerrainScan(BaseSimulatorStateTerm):
         }
 
 
+    def _checkpoint_fields(self) -> dict[str, str]:
+        buffer = self.frame_buffer
+        if buffer is None:
+            return {}
+        return {
+            "tick": "frame_buffer.tick",
+            "captured": "frame_buffer.captured",
+            "available": "frame_buffer.available",
+            **{
+                name: f"frame_buffer.fields.{name}"
+                for name in vars(buffer.fields)
+            },
+        }
+
+
     def playback_state_dict(
         self,
         env_index: int,
     ) -> dict[str, Any]:
-        return self.checkpoint_state_dict()
+        buffer = self.frame_buffer
+        if buffer is None:
+            return self.checkpoint_state_dict()
+        return {
+            "tick": buffer.tick,
+            **checkpoint_value(self._checkpoint_metadata()),
+            **{
+                name: checkpoint_value(value[env_index:env_index + 1])
+                for name, value in buffer.tensors().items()
+            },
+        }
 
 
     def _build_hex_layout(
@@ -194,10 +244,9 @@ class FootTerrainScan(BaseSimulatorStateTerm):
 
     def _get_base_pose(
         self,
-        state: SimulatorState,
+        base_pos_world: torch.Tensor,
+        quaternion: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        base_pos_world = state.qpos[:, self._model_context.base_pos_qpos_ids]
-        quaternion = state.qpos[:, self._model_context.base_quat_qpos_ids]
         quaternion_norm = quaternion.norm(dim=-1, keepdim=True)
         base_pose_valid = (
             base_pos_world.isfinite().all(dim=-1)
@@ -231,7 +280,81 @@ class FootTerrainScan(BaseSimulatorStateTerm):
         env_ids: torch.Tensor | None,
     ) -> dict[str, torch.Tensor]:
 
-        foot_pos_world = state.geom_xpos[:, self._model_context.foot_geom_ids]
+        buffer = self.frame_buffer
+        if buffer is None:
+            return self._measure(*self._state_pose(state), env_ids)
+
+        ids = buffer.env_ids if env_ids is None else env_ids
+        # A reset frame uses the final spawn pose, after task randomization.
+        missing = (buffer.captured[ids] < 0).all(dim=1)
+        if missing.any():
+            self._store_frame(
+                ids[missing],
+                *(value[missing] for value in self._state_pose(state))
+            )
+        return self._read_cached_scan(buffer, ids)
+
+
+    def _read_cached_scan(
+        self,
+        buffer: SensorFrameBuffer,
+        env_ids: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        slot, fresh = buffer.latest(env_ids)
+        heights = buffer.fields.heights[env_ids, slot]
+        return {
+            "foot_terrain_scan_heights": torch.where(fresh[:, None, None], heights, 0.),
+            "foot_terrain_scan_valid": fresh[:, None, None] & buffer.fields.valid[env_ids, slot],
+        }
+
+
+    def _state_pose(
+        self,
+        state: SimulatorState,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return (
+            state.qpos[:, self._model_context.base_pos_qpos_ids],
+            state.qpos[:, self._model_context.base_quat_qpos_ids],
+            state.geom_xpos[:, self._model_context.foot_geom_ids],
+        )
+
+
+    def capture_frame(self) -> None:
+        assert self.frame_buffer is not None
+        self._store_frame(None, *self._simulator.get_scan_pose())
+
+
+    def _store_frame(
+        self,
+        ids: torch.Tensor | None,
+        base_pos: torch.Tensor,
+        quaternion: torch.Tensor,
+        foot_pos: torch.Tensor,
+    ) -> None:
+
+        buffer = self.frame_buffer
+        assert buffer is not None
+        result = self._measure(base_pos, quaternion, foot_pos, ids)
+        buffer.store(
+            buffer.env_ids if ids is None else ids,
+            {
+                "heights": result["foot_terrain_scan_heights"],
+                "valid": result["foot_terrain_scan_valid"],
+                "base_pos": base_pos,
+                "quaternion": quaternion,
+                "foot_pos": foot_pos,
+            }
+        )
+
+
+    def _measure(
+        self,
+        base_pos_world: torch.Tensor,
+        quaternion: torch.Tensor,
+        foot_pos_world: torch.Tensor,
+        env_ids: torch.Tensor | None,
+    ) -> dict[str, torch.Tensor]:
+
         if foot_pos_world.size(0) == 0:
             shape = (*foot_pos_world.shape[:2], self.point_count)
             return {
@@ -239,7 +362,7 @@ class FootTerrainScan(BaseSimulatorStateTerm):
                 "foot_terrain_scan_valid": foot_pos_world.new_empty(shape, dtype=torch.bool),
             }
 
-        base_pos_world, base_to_world, base_pose_valid = self._get_base_pose(state)
+        base_pos_world, base_to_world, base_pose_valid = self._get_base_pose(base_pos_world, quaternion)
         foot_pose_valid = foot_pos_world.isfinite().all(dim=-1) & base_pose_valid[:, None]
         foot_pos_world = torch.where(foot_pose_valid[..., None], foot_pos_world, 0.)
 

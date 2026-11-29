@@ -6,10 +6,9 @@ import math
 import os
 import sys
 import threading
-
 import torch
 import numpy as np
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import redirect_stdout
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
@@ -951,6 +950,13 @@ class IsaacSimRuntime:
         return self._terrain
 
 
+    def get_scan_pose(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        pos, quat = self._articulation.get_world_poses()
+        bodies, _ = self._body_view.get_world_poses()
+        feet = self._tensor(bodies).reshape(self.num_envs, -1, 3)[:, self._foot_body_ids]
+        return self._tensor(pos), self._tensor(quat), feet
+
+
     def resolve_scan_mounts(
         self,
         names: tuple[str, ...],
@@ -1253,15 +1259,20 @@ class IsaacSimRuntime:
     def step(
         self,
         action: torch.Tensor,
-        frame_skip: int
+        frame_skip: int,
+        *,
+        batches: Iterable[int] | None = None,
     ) -> None:
         
         targets = action.to(device=self.context.device, dtype=self.context.dtype)
         self._articulation.set_dof_position_targets(self._warp(targets))
         self._ctrl.copy_(targets)
         self._last_frame_skip = frame_skip
-        for _ in range(frame_skip):
-            self._world.step(render=self.render_mode == "human")
+        if batches is None:
+            batches = (frame_skip,)
+        for steps in batches:
+            for _ in range(steps):
+                self._world.step(render=self.render_mode == "human")
         self._contact_stale.zero_()
 
 

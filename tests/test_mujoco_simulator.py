@@ -63,6 +63,40 @@ def _configure_go1_simulator(
     return simulator
 
 
+def test_scan_capture_uses_geometry_at_integrated_pose(runtime_context, monkeypatch):
+    config = load_yaml(Path(__file__).parents[1] / "configs/simulators/mujoco_unitree_go1_rgb_array.yaml")
+    config.update(frame_skip=5, render_mode=None, step_workers=1)
+    config["simulator_state_manager_config"] = {
+        "terms": {"foot_terrain_scan": {
+            "mount_names": ["scan_rf", "scan_lf", "scan_rh", "scan_lh"],
+            "reference_height": .27, "layers": 0, "timing": {"sample_dt": .004},
+        }}
+    }
+    simulator = MujocoSimulator(runtime_context)
+    simulator.config_update(component=Component(None, None, None, None, None, None), num_envs=1, **config)
+    try:
+        simulator.reset()
+        model, data = simulator.models[0], simulator.datas[0]
+        reference = mujoco.MjData(model)  # pyright: ignore[reportAttributeAccessIssue]
+        data.qvel[0] = 1.
+        read_pose = simulator.get_scan_pose
+        capture_times = []
+
+        def check_pose():
+            pose = read_pose()
+            reference.qpos[:] = data.qpos
+            mujoco.mj_forward(model, reference)  # pyright: ignore[reportAttributeAccessIssue]
+            np.testing.assert_allclose(data.geom_xpos, reference.geom_xpos, atol=1e-10)
+            capture_times.append(data.time)
+            return pose
+
+        monkeypatch.setattr(simulator, "get_scan_pose", check_pose)
+        simulator.step(torch.zeros(1, model.nu))
+        assert capture_times == pytest.approx([.004, .008])
+    finally:
+        simulator.close()
+
+
 def test_mujoco_maps_named_leg_joints_to_qpos(runtime_context):
     simulator = _configure_go1_simulator(runtime_context)
     simulator.config_update(

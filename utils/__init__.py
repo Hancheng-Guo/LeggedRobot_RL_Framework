@@ -1,4 +1,8 @@
-from .checkpoint import CheckpointStateOwner, CheckpointStateManager
+from .checkpoint import (
+    CheckpointStateOwner,
+    CheckpointStateManager,
+    checkpoint_value,
+)
 from .component import (
     COMPONENT_CONFIG_DIR_MAP,
     Component,
@@ -28,6 +32,7 @@ from .tensorboard import launch_tensorboard
 __all__ = (
     "CheckpointStateOwner",
     "CheckpointStateManager",
+    "checkpoint_value",
 
     "COMPONENT_CONFIG_DIR_MAP",
     "Component",

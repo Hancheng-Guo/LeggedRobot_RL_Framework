@@ -34,6 +34,10 @@ class FakeSimulator:
         else:
             self.state[env_ids] = 0.0
 
+    def state_reset_transaction(self, env_ids=None):
+        from contextlib import nullcontext
+        return nullcontext()
+
     def get_state(
         self,
         env_ids: torch.Tensor | None = None,

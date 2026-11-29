@@ -542,6 +542,10 @@ class IsaacSimSimulator(BaseSimulator):
         )
 
 
+    def get_scan_pose(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self._require_backend().get_scan_pose()
+
+
     def resolve_scan_mounts(
         self,
         names: tuple[str, ...],
@@ -600,6 +604,7 @@ class IsaacSimSimulator(BaseSimulator):
         env_ids: torch.Tensor | None = None
     ) -> None:
         self._require_backend().reset(env_ids)
+        self.simulator_state_manager.reset(env_ids)
 
 
     def get_terrain_spawn_geometry(self) -> TerrainSpawnGeometry:
@@ -722,7 +727,12 @@ class IsaacSimSimulator(BaseSimulator):
             raise ValueError(
                 f"Action must have shape {expected_shape}, got {tuple(action.shape)}."
             )
-        self._require_backend().step(action, self.frame_skip)
+        backend = self._require_backend()
+        if self.simulator_state_manager.has_timed_terms:
+            batches = self.simulator_state_manager.physics_batches(self.frame_skip)
+            backend.step(action, self.frame_skip, batches=batches)
+        else:
+            backend.step(action, self.frame_skip)
 
 
     def get_state(

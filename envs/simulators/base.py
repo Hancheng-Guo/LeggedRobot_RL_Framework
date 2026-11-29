@@ -1,6 +1,7 @@
 import torch
 import numpy as np
 from pathlib import Path
+from contextlib import AbstractContextManager
 from typing import Any
 from copy import deepcopy
 from abc import ABC, abstractmethod
@@ -87,6 +88,12 @@ class BaseSimulator(ABC):
         env_index: int,
     ) -> dict[str, Any]:
         return self.simulator_state_manager.playback_state_dict(env_index)
+
+
+    def state_reset_transaction(
+        self, env_ids: torch.Tensor | None = None,
+    ) -> AbstractContextManager[None]:
+        return self.simulator_state_manager.reset_transaction(env_ids)
 
 
     def query_ground_rays(

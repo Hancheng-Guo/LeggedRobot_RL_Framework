@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from typing import Any, Generic, TypeVar
 from copy import copy
+from functools import partial
 
 from .base import BaseSimulator
 from .terrain import TerrainGeometry, TerrainPatch, TerrainSpawnGeometry
@@ -244,6 +245,17 @@ class MujocoSimulator(BaseSimulator):
         self._build_model_context()
         self._build_simulator_state_manager(state_manager_config)
         self._initialize_state_buffers()
+
+
+    def get_scan_pose(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        qpos = self._tensor(np.stack([data.qpos for data in self.datas]))
+        foot_ids = self.model_context.foot_geom_ids.tolist()
+        feet = self._tensor(np.stack([data.geom_xpos[foot_ids] for data in self.datas]))
+        return (
+            qpos[:, self.model_context.base_pos_qpos_ids],
+            qpos[:, self.model_context.base_quat_qpos_ids],
+            feet,
+        )
 
 
     def resolve_scan_mounts(
@@ -675,6 +687,8 @@ class MujocoSimulator(BaseSimulator):
                     mujoco.mj_resetDataKeyframe(model, data, self.reset_keyframe_id)  # pyright: ignore[reportAttributeAccessIssue]
                 mujoco.mj_forward(model, data)  # pyright: ignore[reportAttributeAccessIssue]
 
+        self.simulator_state_manager.reset(env_ids)
+
 
     def apply_terrain(
         self,
@@ -890,26 +904,27 @@ class MujocoSimulator(BaseSimulator):
         for env_id, data in enumerate(self.datas):
             data.ctrl[:] = action_np[env_id]
 
-        if self._step_executor is None:
-            for model, data in zip(self.models, self.datas):
-                self._step_model(model, data)
-        else:
-            tuple(self._step_executor.map(
-                self._step_model,
-                self.models,
-                self.datas,
-            ))
+        for steps in self.simulator_state_manager.physics_batches(self.frame_skip):
+            step_model = partial(self._step_model, steps=steps)
+            if self._step_executor is None:
+                for model, data in zip(self.models, self.datas):
+                    step_model(model, data)
+            else:
+                tuple(self._step_executor.map(step_model, self.models, self.datas))
 
 
-    def _step_model(self, model, data) -> None:
+    def _step_model(
+        self,
+        model: mujoco.MjModel,  # pyright: ignore[reportAttributeAccessIssue]
+        data: mujoco.MjData,  # pyright: ignore[reportAttributeAccessIssue]
+        steps: int,
+    ) -> None:
+        mujoco.mj_step(model, data, nstep=steps)  # pyright: ignore[reportAttributeAccessIssue]
+        if self.simulator_state_manager.terms:
+            # mj_step integrates qpos after evaluating the world geometry used by scans.
+            mujoco.mj_kinematics(model, data)  # pyright: ignore[reportAttributeAccessIssue]
 
-        mujoco.mj_step(  # pyright: ignore[reportAttributeAccessIssue]
-            model,
-            data,
-            nstep=self.frame_skip,
-        )
 
-    
     def render(self) -> np.ndarray | None:
 
         if self.render_mode is None:
@@ -1238,10 +1253,10 @@ class MujocoSimulator(BaseSimulator):
             "geom_xpos",
             "actuator_force",
         )
-        for env_index, data in enumerate(datas):
+        for row, data in enumerate(datas):
             for name in names:
                 np.copyto(
-                    getattr(numpy_buffers, name)[env_index],
+                    getattr(numpy_buffers, name)[row],
                     getattr(data, name),
                 )
 
@@ -1275,17 +1290,17 @@ class MujocoSimulator(BaseSimulator):
         assert numpy_buffers is not None
         assert tensor_buffers is not None
 
-        for env_index, data in enumerate(datas):
+        for row, data in enumerate(datas):
             rotation_body_to_world = data.xmat[base_id].reshape(3, 3)
             rotation_world_to_body = rotation_body_to_world.T
             np.matmul(
                 rotation_world_to_body,
                 data.qvel[lin_vel_ids],
-                out=numpy_buffers.base_lin_vel_body[env_index],
+                out=numpy_buffers.base_lin_vel_body[row],
             )
             # Free-joint angular qvel is already expressed in the local body frame.
             np.copyto(
-                numpy_buffers.base_ang_vel_body[env_index],
+                numpy_buffers.base_ang_vel_body[row],
                 data.qvel[ang_vel_ids]
             )
 
@@ -1317,14 +1332,14 @@ class MujocoSimulator(BaseSimulator):
         assert tensor_buffers is not None
         
         geom_xvel = numpy_buffers.geom_xvel
-        for env_index, (model, data) in enumerate(zip(models, datas)):
+        for row, (model, data) in enumerate(zip(models, datas)):
             for geom_id in range(model.ngeom):
                 mujoco.mj_objectVelocity(  # pyright: ignore[reportAttributeAccessIssue]
                     model,
                     data,
                     mujoco.mjtObj.mjOBJ_GEOM,  # pyright: ignore[reportAttributeAccessIssue]
                     geom_id,
-                    geom_xvel[env_index, geom_id],
+                    geom_xvel[row, geom_id],
                     0,
                 )
 
@@ -1380,18 +1395,18 @@ class MujocoSimulator(BaseSimulator):
             device=self.context.device,
         )
         
-        for env_index, pairs in enumerate(contact_pairs):
+        for row, pairs in enumerate(contact_pairs):
             if pairs.shape[0] > 0:
-                contact_geom_ids[env_index, :pairs.shape[0]] = (
+                contact_geom_ids[row, :pairs.shape[0]] = (
                     torch.as_tensor(
                         pairs,
                         dtype=torch.long,
                         device=self.context.device,
                     )
                 )
-                contact_forces[env_index, :pairs.shape[0]] = (
+                contact_forces[row, :pairs.shape[0]] = (
                     torch.as_tensor(
-                        contact_force_arrays[env_index],
+                        contact_force_arrays[row],
                         dtype=self.context.dtype,
                         device=self.context.device,
                     )

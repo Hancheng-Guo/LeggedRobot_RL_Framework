@@ -4,6 +4,8 @@
 
 以下配置路径和命令均以项目根目录为基准。两端均可通过 `simulator_state_manager_config.terms.foot_terrain_scan` 启用平地和随机地形上的足端扫描。安装点按足序填写，三种测距模式与完整示例见[足端扫描配置](plans/terrain_sensor_development_plan_zh.md#三职责分配与配置)。
 
+需要模拟传感器频率与延迟时，可在 `foot_terrain_scan` 下添加 `timing: {sample_dt: 0.04, delay: 0.02, max_age: 0.10}`。三个数均以秒计。该示例每 40 ms 采集一次，20 ms 后可读，帧龄超过 100 ms 时输出零高度与全假掩码。将 `sample_dt` 与仿真器的 `control_dt` 比较即可判断相对频率。前者较小时，一个控制步内可能采集多帧；两者相等时同频；前者较大时，连续多个控制步可复用同一帧，直到新帧可用或旧帧超龄。省略 `timing` 时，每次读取状态同步扫描。 [时序与缓存](plans/terrain_sensor_development_plan_zh.md#八扩展-a采集时序与缓存)
+
 ## 6.1 MuJoCo 基础配置
 
 ```yaml

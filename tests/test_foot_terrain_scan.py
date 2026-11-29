@@ -24,15 +24,18 @@ def _mounts(names):
     return torch.zeros(len(names), 3), torch.tensor([[0., 0., -1.]]).repeat(len(names), 1)
 
 
-def _manager(context, model_context, query, robot_query=None, **config):
+def _manager(context, model_context, query, robot_query=None, *, num_envs=2, **config):
     config.setdefault("mount_names", [str(i) for i in model_context.foot_geom_ids.tolist()])
     config.setdefault("reference_height", .5)
     config.setdefault("hit_mode", "ground_only")
     manager = SimulatorStateManager(
-        num_envs=2,
+        num_envs=num_envs,
         context=context,
         model_context=model_context,
-        simulator=_ScanSimulator(query_ground_rays=query, resolve_scan_mounts=_mounts, query_robot_rays=robot_query),
+        simulator=_ScanSimulator(
+            num_envs=num_envs, sim_dt=.01, resolve_scan_mounts=_mounts,
+            query_ground_rays=query, query_robot_rays=robot_query,
+        ),
         terms={"foot_terrain_scan": config},
     )
     return manager, manager.model_context
@@ -331,3 +334,163 @@ def test_optical_axis_cone_includes_edge(runtime_context, model_context):
                   torch.tensor([[[.5, 0., 0.], [.501, 0., 0.]]]))
     assert state.foot_terrain_scan_valid is not None
     assert state.foot_terrain_scan_valid.flatten().tolist() == [True, False]
+
+
+def _timed_scan(context, model_context, num_envs=2, /, **timing):
+    position = torch.tensor([[0., 0., .6]]).repeat(num_envs, 1)
+    quat = torch.tensor([[1., 0., 0., 0.]]).repeat(num_envs, 1)
+    feet = torch.zeros(num_envs, 1, 3)
+    feet[:, 0, 2] = torch.arange(num_envs) * .1 + .2
+    calls = []
+
+    def ground(origins, directions, limit, env_ids):
+        calls.append(None if env_ids is None else env_ids.tolist())
+        return HorizontalPlaneRayQuery(0.)(origins, directions, limit, env_ids)
+
+    manager, _ = _manager(context, _model(model_context, (0,)), ground, num_envs=num_envs,
+                          layers=0, timing=timing)
+    scan = manager.terms["foot_terrain_scan"]
+    assert isinstance(scan, FootTerrainScan) and isinstance(scan._simulator, _ScanSimulator)
+    scan._simulator.get_scan_pose = lambda: (position, quat, feet)
+
+    def read(ids=None):
+        rows = slice(None) if ids is None else ids
+        state = _read(manager, position[rows], quat[rows], feet[rows], ids)
+        return state.as_dict()["foot_terrain_scan_heights"], state.as_dict()["foot_terrain_scan_valid"]
+
+    def advance(steps):
+        batches = []
+        for batch in manager.physics_batches(steps):
+            feet[..., 2] += batch * .01
+            batches.append(batch)
+        return batches
+
+    return manager, feet, calls, read, advance
+
+
+def test_timed_scan_delivers_capture_pose_at_deadlines(runtime_context, model_context):
+    manager, feet, calls, read, advance = _timed_scan(
+        runtime_context, model_context, sample_dt=0.04, delay=0.02, max_age=0.03,
+    )
+    assert not read()[1].any()
+    assert not read(torch.empty(0, dtype=torch.long))[1].numel()
+    assert len(calls) == 1
+    initial_height = feet[..., 2:].clone()
+    assert advance(2) == [2]
+    height, valid = read()
+    torch.testing.assert_close(height, initial_height)
+    assert valid.all()
+    for _ in range(2):
+        torch.testing.assert_close(read(torch.tensor([1, 0]))[0], height.flip(0))
+    assert len(calls) == 1
+    assert advance(3) == [2, 1]
+    assert not read()[1].any() and not read()[0].any()
+    advance(1)
+    torch.testing.assert_close(read()[0], initial_height + .04)
+    assert read()[1].all() and len(calls) == 2
+    saved = manager.checkpoint_state_dict()["terms"]["foot_terrain_scan"]
+    assert saved["tick"] == 6 and saved["captured"][0].tolist() == [0, 4]
+    assert saved["available"][1].tolist() == [2, 6]
+    torch.testing.assert_close(saved["foot_pos"][:, 1, :, 2:], initial_height + .04)
+
+
+def test_timed_scan_reset_and_resume_with_multiple_pending_frames(runtime_context, model_context):
+    timing = dict(sample_dt=0.02, delay=0.05)
+    manager, feet, calls, read, advance = _timed_scan(runtime_context, model_context, **timing)
+    read()
+    assert advance(7) == [2, 2, 2, 1]
+    ids = torch.tensor([1])
+    old, _ = read()
+    manager.reset(ids)
+    feet[1, :, 2] += .5
+    height, valid = read()
+    assert valid[0].all() and not valid[1].any() and calls[-1] == [1]
+    torch.testing.assert_close(height[0], old[0])
+    saved = manager.checkpoint_state_dict()
+    restored, other_feet, other_calls, other_read, other_advance = _timed_scan(
+        runtime_context, model_context, **timing,
+    )
+    restored.load_checkpoint_state_dict(saved)
+    other_feet.copy_(feet)
+    single, one_foot, _, one_read, one_advance = _timed_scan(
+        runtime_context, model_context, 1, **timing,
+    )
+    single.load_checkpoint_state_dict(manager.playback_state_dict(1))
+    one_foot.copy_(feet[1:])
+    torch.testing.assert_close(other_read(), read())
+    assert not other_calls
+    for _ in range(9):
+        advance(1)
+        other_advance(1)
+        one_advance(1)
+        height, valid = read()
+        torch.testing.assert_close(other_read(), (height, valid))
+        torch.testing.assert_close(one_read(), (height[1:], valid[1:]))
+    assert valid.all() and height[1].item() > .8
+
+
+@pytest.mark.parametrize("control_steps", [1, 3, 5])
+def test_zero_delay_control_rate_matches_synchronous_scan(runtime_context, model_context, control_steps):
+    _, feet, calls, read, advance = _timed_scan(runtime_context, model_context, sample_dt=control_steps * .01)
+    sync, _ = _manager(runtime_context, _model(model_context, (0,)), HorizontalPlaneRayQuery(0.), layers=0)
+    position = torch.tensor([[0., 0., .6]]).repeat(2, 1)
+    quat = torch.tensor([[1., 0., 0., 0.]]).repeat(2, 1)
+    for tick in range(4):
+        baseline = _read(sync, position, quat, feet).as_dict()
+        for _ in range(2):
+            torch.testing.assert_close(read(), (baseline["foot_terrain_scan_heights"],
+                                                baseline["foot_terrain_scan_valid"]))
+        assert len(calls) == tick + 1
+        advance(control_steps)
+
+
+@pytest.mark.parametrize("timing", [
+    {"sample_dt": 0}, {"sample_dt": True}, {"sample_dt": .009},
+    {"sample_dt": 2, "delay": -1}, {"sample_dt": 2, "max_age": False},
+])
+def test_scan_rejects_invalid_timing(runtime_context, model_context, timing):
+    with pytest.raises(ValueError, match="Sensor timing"):
+        _timed_scan(runtime_context, model_context, **timing)
+
+
+def test_timed_scan_checkpoint_rejects_different_delivery_time(runtime_context, model_context):
+    original, _, _, read, advance = _timed_scan(runtime_context, model_context, sample_dt=0.04, delay=0.01)
+    changed, *_ = _timed_scan(runtime_context, model_context, sample_dt=0.04, delay=0.02)
+    read()
+    advance(2)
+    with pytest.raises(ValueError, match=r"scan\.timing\.delay"):
+        changed.load_checkpoint_state_dict(original.checkpoint_state_dict())
+
+
+def test_slow_scan_reuses_latest_delivery_across_control_steps(runtime_context, model_context):
+    _, feet, calls, read, advance = _timed_scan(runtime_context, model_context, sample_dt=0.13, delay=0.06)
+    initial = feet[..., 2:].clone()
+    assert not read()[1].any()
+    for control_step, capture in enumerate((None, 0, 0, 13, 13, 13, 26), start=1):
+        advance(5)
+        for _ in range(2):
+            heights, valid = read()
+            if capture is None:
+                assert not valid.any() and not heights.any()
+            else:
+                assert valid.all()
+                torch.testing.assert_close(heights, initial + capture * .01)
+        assert len(calls) == 1 + (5 * control_step) // 13
+
+def test_fractional_scan_deadlines_do_not_drift(runtime_context, model_context):
+    _, feet, calls, read, advance = _timed_scan(
+        runtime_context, model_context, sample_dt=.025, delay=.015, max_age=.025,
+    )
+    initial = feet[..., 2:].clone()
+    read()
+    for tick in range(1, 102):
+        advance(1)
+        heights, valid = read()
+        # 2.5 ticks per sample, 1.5 ticks to delivery. Only age 2 ticks is usable.
+        due = [t for t in range(tick + 1) if t % 5 in (0, 3)]
+        assert len(calls) == len(due)
+        if tick - 2 in due:
+            assert valid.all()
+            torch.testing.assert_close(heights, initial + (tick - 2) * .01)
+        else:
+            assert not valid.any() and not heights.any()

@@ -2,6 +2,8 @@
 # Isaac Sim owns this scientific Python stack independently of core.txt.
 
 absl-py==2.4.0
+# Its pytest plugin is tested with the pytest pin in requirements/dev.txt.
+anyio==4.14.2
 etils==1.13.0
 filelock==3.25.2
 fsspec==2026.2.0

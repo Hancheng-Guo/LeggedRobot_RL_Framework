@@ -1,4 +1,4 @@
-"""Stage 4 native scan acceptance. Run each backend and phase in a fresh process."""
+"""Native terrain scan acceptance. Run each backend and phase in a fresh process."""
 import argparse
 import json
 from pathlib import Path
@@ -95,6 +95,116 @@ def verify_geometry(env, isaac, output, play_scan):
     return data
 
 
+def verify_timing(env, obs):
+    from unittest.mock import patch
+
+    sim = env.simulator
+    scan = sim.simulator_state_manager.terms["foot_terrain_scan"]
+    buffer = scan.frame_buffer
+    action = obs.new_zeros((env.num_envs, env.action_dim))
+    initial = sim.get_state().clone()
+    assert not initial.foot_terrain_scan_valid.any()
+    with patch.object(sim, "query_surface_rays", wraps=sim.query_surface_rays) as query:
+        sim.step(action)
+        first = sim.get_state()
+        # Reset capture at 0, due at 4. Tick 3 was also captured, due at 7.
+        assert buffer.tick == 5 and query.call_count == 1
+        torch.testing.assert_close(first.foot_terrain_scan_heights, buffer.fields.heights[:, 0])
+        assert first.foot_terrain_scan_valid.any()
+        sim.step(action)
+        state = sim.get_state().clone()
+        assert buffer.tick == 10 and query.call_count == 3
+        # Tick 6 is deliverable, tick 9 is still queued.
+        slot = 2
+        torch.testing.assert_close(state.foot_terrain_scan_heights, buffer.fields.heights[:, slot])
+        torch.testing.assert_close(state.foot_terrain_scan_valid, buffer.fields.valid[:, slot])
+        ids = torch.tensor([2, 0], device=action.device)
+        torch.testing.assert_close(sim.get_state(ids).foot_terrain_scan_heights,
+                                   state.foot_terrain_scan_heights[ids])
+        assert query.call_count == 3
+    saved = sim.checkpoint_state_dict()
+    done = torch.tensor([False, True, False, False], device=action.device)
+    with patch.object(env.task, "compute_observation", side_effect=RuntimeError("timing rollback")):
+        try:
+            env._reset_done_envs(obs, done, torch.zeros_like(done))
+        except RuntimeError as error:
+            assert str(error) == "timing rollback"
+        else:
+            raise AssertionError("Expected reset failure")
+    restored = sim.checkpoint_state_dict()["terms"]["foot_terrain_scan"]
+    for name, value in saved["terms"]["foot_terrain_scan"].items():
+        if isinstance(value, torch.Tensor):
+            torch.testing.assert_close(restored[name], value)
+        else:
+            assert restored[name] == value
+    env._reset_done_envs(obs, done, torch.zeros_like(done))
+    reset = sim.get_state()
+    assert not reset.foot_terrain_scan_valid[1].any()
+    torch.testing.assert_close(reset.foot_terrain_scan_heights[~done],
+                               state.foot_terrain_scan_heights[~done])
+    sim.load_checkpoint_state_dict(saved)
+    torch.testing.assert_close(sim.get_state().foot_terrain_scan_heights, state.foot_terrain_scan_heights)
+    return {"physics_ticks": buffer.tick, "scheduled_captures": 3, "rollback_verified": True}
+
+
+def verify_slow_timing(env, obs):
+    from unittest.mock import patch
+
+    sim = env.simulator
+    scan = sim.simulator_state_manager.terms["foot_terrain_scan"]
+    buffer = scan.frame_buffer
+    action = obs.new_zeros((env.num_envs, env.action_dim))
+    frames = {0: (buffer.fields.heights[:, 0].clone(), buffer.fields.valid[:, 0].clone())}
+    measure = scan._measure
+
+    def record(*args):
+        result = measure(*args)
+        frames[buffer.tick] = (result["foot_terrain_scan_heights"].clone(),
+                               result["foot_terrain_scan_valid"].clone())
+        return result
+
+    delivered = [None, 0, 0, 13, 13, 13, 26]
+    with patch.object(scan, "_measure", side_effect=record), patch.object(
+        sim, "query_surface_rays", wraps=sim.query_surface_rays,
+    ) as query:
+        for control_step, expected in enumerate(delivered, start=1):
+            sim.step(action)
+            tick = control_step * 5
+            for _ in range(2):
+                state = sim.get_state()
+                if expected is None:
+                    assert not state.foot_terrain_scan_valid.any()
+                    assert not state.foot_terrain_scan_heights.any()
+                else:
+                    heights, valid = frames[expected]
+                    assert valid.any()
+                    torch.testing.assert_close(state.foot_terrain_scan_heights, heights)
+                    torch.testing.assert_close(state.foot_terrain_scan_valid, valid)
+            assert buffer.tick == tick and query.call_count == tick // 13
+    assert list(frames) == [0, 13, 26]
+    return {"capture_ticks": list(frames), "delivered_capture_ticks": delivered}
+
+
+def verify_synchronous_timing(env, obs):
+    from unittest.mock import patch
+
+    sim = env.simulator
+    scan = sim.simulator_state_manager.terms["foot_terrain_scan"]
+    action = obs.new_zeros((env.num_envs, env.action_dim))
+    for _ in range(4):
+        with patch.object(sim, "query_surface_rays", wraps=sim.query_surface_rays) as query:
+            sim.step(action)
+            state = sim.get_state()
+            repeated = sim.get_state()
+            assert query.call_count == 1
+        # Use the same measurement from the ordinary full physical state at this tick.
+        synchronous = scan._measure(*scan._state_pose(state), None)
+        for key, value in synchronous.items():
+            torch.testing.assert_close(state.term_values[key], value)
+            torch.testing.assert_close(repeated.term_values[key], value)
+    return {"synchronous_comparisons": 4}
+
+
 def render_scan(env, output, play):
     from unittest.mock import patch
     import numpy as np
@@ -139,7 +249,7 @@ def render_scan(env, output, play):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("backend", choices=["mujoco", "isaac_sim"])
-    parser.add_argument("phase", choices=["source", "resume", "baseline", "benchmark", "plane", "slope", "geometry"])
+    parser.add_argument("phase", choices=["source", "resume", "baseline", "benchmark", "plane", "slope", "geometry", "timing", "timing_slow", "timing_sync"])
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--play-scan", action="store_true", help="Display live rays in the geometry phase")
     args = parser.parse_args()
@@ -169,6 +279,20 @@ def main():
         }}}
         task["observation_manager_config"]["terms"].update(
             foot_terrain_scan_heights={"clip_range": [-1., .6]}, foot_terrain_scan_valid={})
+    if args.phase == "timing":
+        sim["frame_skip"] = 5
+        sim["simulator_state_manager_config"]["terms"]["foot_terrain_scan"]["timing"] = {
+            "sample_dt": round(3 * sim["sim_dt"], 12), "delay": round(4 * sim["sim_dt"], 12),
+        }
+    if args.phase == "timing_slow":
+        sim["frame_skip"] = 5
+        sim["simulator_state_manager_config"]["terms"]["foot_terrain_scan"]["timing"] = {
+            "sample_dt": round(13 * sim["sim_dt"], 12), "delay": round(6 * sim["sim_dt"], 12),
+        }
+    if args.phase == "timing_sync":
+        sim["simulator_state_manager_config"]["terms"]["foot_terrain_scan"]["timing"] = {
+            "sample_dt": round(sim["frame_skip"] * sim["sim_dt"], 12),
+        }
     def config(name, data):
         path = output / (name + ".yaml")
         path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
@@ -196,6 +320,12 @@ def main():
             torch.testing.assert_close(state.foot_terrain_scan_valid, expected[1])
         if args.phase == "geometry":
             record.update(verify_geometry(env, isaac, output, args.play_scan))
+        if args.phase == "timing":
+            record.update(verify_timing(env, obs))
+        if args.phase == "timing_slow":
+            record.update(verify_slow_timing(env, obs))
+        if args.phase == "timing_sync":
+            record.update(verify_synchronous_timing(env, obs))
         action = obs.new_zeros((4, env.action_dim))
         for _ in range(4):
             env.step(action)

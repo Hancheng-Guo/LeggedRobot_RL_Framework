@@ -63,6 +63,10 @@ class FakeIsaacBackend:
         self.activated_mode: str | None = None
         self.render_mode: str | None = None
 
+    def get_scan_pose(self):
+        state = self.get_state()
+        return state["qpos"][:, :3], state["qpos"][:, 3:7], state["geom_xpos"][:, 1:3]
+
     def resolve_scan_mounts(self, names):
         return torch.zeros(len(names), 3), torch.tensor([[0., 0., -1.]]).repeat(len(names), 1)
 
@@ -108,7 +112,9 @@ class FakeIsaacBackend:
     def reset(self, env_ids: torch.Tensor | None = None) -> None:
         self.reset_ids = env_ids
 
-    def step(self, action: torch.Tensor, frame_skip: int) -> None:
+    def step(self, action: torch.Tensor, frame_skip: int, *, batches=None) -> None:
+        if batches is not None:
+            assert sum(batches) == frame_skip
         self.step_action = action
         self.step_frame_skip = frame_skip
 

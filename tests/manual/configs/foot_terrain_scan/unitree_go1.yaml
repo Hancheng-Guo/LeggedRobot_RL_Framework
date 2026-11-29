@@ -1,0 +1,8 @@
+# Simulator state term parameters for both Go1 backends, in configured foot order.
+mount_names: [scan_rf, scan_lf, scan_rh, scan_lh]
+reference_height: 0.27
+spacing: 0.12
+layers: 4
+max_distance: 2.0
+max_angle_deg: 90.0
+hit_mode: visible_ground

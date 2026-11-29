@@ -171,7 +171,9 @@ ANYmal C 和 Go1 都能在双后端加载安装点，名称与足序一一对应
 | ANYmal C | (0.460, −0.075, −0.096) | 沿机身中线左右、前后镜像 | `base` | `/Geometry/base` |
 | Go1 | (0.100, −0.085, −0.035) | 同上 | `trunk` | `/Geometry/base/trunk` |
 
-MuJoCo 打开 site group 4 可查看青色安装标记；Isaac 可在 Stage 中选择同名 Xform 查看坐标轴，显示 guide 用途几何可查看朝向锥。渲染验收临时显示 guide。四份资产均已加载验证，跨后端对照全部八对安装点的位置和光轴，并验证机身平移、滚转后的变换。MuJoCo 与修改前编译模型的自由度、关节数量、质量、惯量、碰撞几何与摩擦参数一致。USD 标记无刚体与碰撞 API。 [ANYmal C 安装图](images/scan_mounts/anymal_c.png) · [Go1 安装图](images/scan_mounts/unitree_go1.png)
+MuJoCo 打开 site group 4 可查看青色安装标记；Isaac 可在 Stage 中选择同名 Xform 查看坐标轴，显示 guide 用途几何可查看朝向锥。渲染验收临时显示 guide。四份资产均已加载验证，跨后端对照全部八对安装点的位置和光轴，并验证机身平移、滚转后的变换。MuJoCo 与修改前编译模型的自由度、关节数量、质量、惯量、碰撞几何与摩擦参数一致。USD 标记无刚体与碰撞 API。
+![ANYmal C 安装图](images/scan_mounts/anymal_c.png)
+![Go1 安装图](images/scan_mounts/unitree_go1.png)
 
 **ANYmal C 自遮挡抽查。** 用 MJCF 可视网格、水平地面、0.50 m 参考高度和默认 61 束检查。站姿下，侧面候选位置每足有 30 束先命中机器人，移至前后端下缘后降至 8 束。四足 HFE 相对站姿分别统一加、减 0.24 rad 时，新位置各有 30/244 束被遮挡。三种姿态的中心束均被遮挡。此结果用于比较安装位置；阶段 3 用这些遮挡核对三种查询模式的差异，实机视场覆盖需要另行核验。 [复验脚本](../../tests/manual/check_anymal_scan_mount_visibility.py)
 
@@ -196,7 +198,8 @@ MuJoCo 打开 site group 4 可查看青色安装标记；Isaac 可在 Stage 中�
 - ANYmal C 和 Go1 各在 MuJoCo 与 Isaac Sim 的三个环境中完成平地复验，覆盖默认站姿、14° 滚转与关节移动、非连续环境索引和空选择。用独立坐标变换对照发射方向、解析平面距离和重力投影，以固定波束验证腿移入、移出后的测距变化。Go1 关闭扫描时仍为 112 维观测，射线查询为零。 [原生验收与播放脚本](../../tests/manual/verify_scan_surfaces.py) · [启闭基线](../../tests/manual/verify_foot_terrain_scan_plane.py)
 - `first_surface` 和 `visible_ground` 在相同帧逐束返回相同高度。真实资产上前者将自身命中标为有效，后者保留该高度并将地面掩码置假。MuJoCo 查询项目资产的可视 geom 组 2；Isaac 复用连杆局部可视网格，在求交时采用同帧刚体位姿。两端按各自的资产外形计算遮挡。倾斜解析面、视场边缘和量程端点另有单元用例。 [扫描测试](../../tests/test_foot_terrain_scan.py)
 - Go1 站姿复验发现原安装点位于 MJCF 外壳内。两份资产的安装点统一下移 15 mm，当前右前外参为 (0.100, −0.085, −0.050) m，其余按阶段 2 的镜像规则布置。按右前、左前、右后、左后统计，在 80° 半角、每足 61 束时，Go1 两端站姿的自身命中数均为 13、13、4、4；ANYmal C 在 MuJoCo 每足 8 束、Isaac 每足 6 束。
-- 从仓库根目录运行 `python -m tests.manual.verify_scan_surfaces mujoco anymal_c --play` 可查看安装点、中心束、圆锥视场边界和最近命中点。替换为 `isaac_sim` 或 `unitree_go1` 可检查另一后端或机型，使用 `--image scan.png` 可保存同一视图。 [四组实测投影图](images/foot_scan_stage3.png)
+- 从仓库根目录运行 `python -m tests.manual.verify_scan_surfaces mujoco anymal_c --play` 可查看安装点、中心束、圆锥视场边界和最近命中点。替换为 `isaac_sim` 或 `unitree_go1` 可检查另一后端或机型，使用 `--image scan.png` 可保存同一视图。
+![四组实测投影图](images/foot_scan_stage3.png)
 
 ## 七、阶段 4：双后端地形扫描与训练集成
 

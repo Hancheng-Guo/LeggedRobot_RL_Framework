@@ -7,7 +7,7 @@ The extended ANYmal C robot description, simulation, and control software is ava
 
 **Author & Maintainer: Linus Isler, [ANYbotics](https://www.anybotics.com)**
 
-[![ANYmal C Robot Description](doc/anymal_c_rviz.png)](doc/anymal_c_rviz.png)
+![ANYmal C Robot Description](doc/anymal_c_rviz.png)
 
 ## License
 

@@ -61,8 +61,13 @@ python -m pytest -m 'core or mujoco' tests -q -p no:cacheprovider --basetemp tem
 
 ## 实际渲染图像
 
-- [平地全景](terrain_0_plane.png)、[坡面全景](terrain_1_slope.png)、[起伏地形全景](terrain_2_rough.png)。
-- [reset 前](before_reset.png)、[reset 后](after_reset.png)、[reset 后地形全景](terrain_after_reset.png)。
+| 平地全景 | 坡面全景 | 起伏地形全景 |
+| --- | --- | --- |
+| ![平地全景](terrain_0_plane.png) | ![坡面全景](terrain_1_slope.png) | ![起伏地形全景](terrain_2_rough.png) |
+
+| reset 前 | reset 后 | reset 后地形全景 |
+| --- | --- | --- |
+| ![reset 前](before_reset.png) | ![reset 后](after_reset.png) | ![reset 后地形全景](terrain_after_reset.png) |
 
 ## 职责划分调整（2026-11-05）
 

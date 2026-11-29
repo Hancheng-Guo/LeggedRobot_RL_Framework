@@ -59,7 +59,15 @@
 | 起伏地形 | 换 patch 后 |
 | ![起伏地形](images/terrain_2_rough.png) | ![换 patch 后](images/terrain_after_reset.png) |
 
-四模式的固定回放画面：[Uniform](images/uniform_playback.png)、[仅地形课程](images/terrain_only_playback.png)、[联合课程](images/joint_playback.png)、[独立实例](images/separate_playback.png)。
+四模式的固定回放画面。
+
+| Uniform | 仅地形课程 |
+| --- | --- |
+| ![Uniform](images/uniform_playback.png) | ![仅地形课程](images/terrain_only_playback.png) |
+
+| 联合课程 | 独立实例 |
+| --- | --- |
+| ![联合课程](images/joint_playback.png) | ![独立实例](images/separate_playback.png) |
 
 ## 复跑
 
@@ -97,7 +105,11 @@ MuJoCo/core 完整回归为 1165 passed、11 skipped（包含真实渲染）；�
 - 七模式真实 PPO 初训、恢复、续训、固定回放和渲染均通过：原有四模式，以及仅难度参与、仅类型参与、两轴不同实例。每模式 4 环境、2 次初训更新＋2 次续训更新，共 1024 条转移。
 - 单元测试另外覆盖六种轴策略组合、首次恢复保持状态、后续分配对照和默认 Fixed 类型保持。
 
-结果见 [按轴采样验收](axis_verification.json)、[渲染运行日志](axis_render.log)、[MuJoCo 回归](axis_mujoco_tests.log)、[Isaac 回归](axis_isaac_tests.log)。新模式实际图像：[仅难度课程](images/difficulty_only_playback.png)、[仅类型课程](images/type_only_playback.png)、[两轴不同实例](images/axis_separate_playback.png)。
+结果见 [按轴采样验收](axis_verification.json)、[渲染运行日志](axis_render.log)、[MuJoCo 回归](axis_mujoco_tests.log)、[Isaac 回归](axis_isaac_tests.log)。
+
+| 仅难度课程 | 仅类型课程 | 两轴不同实例 |
+| --- | --- | --- |
+| ![仅难度课程](images/difficulty_only_playback.png) | ![仅类型课程](images/type_only_playback.png) | ![两轴不同实例](images/axis_separate_playback.png) |
 
 ## LocomotionTask 职责整理（2026-11-14）
 

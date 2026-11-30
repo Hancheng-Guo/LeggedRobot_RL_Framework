@@ -12,6 +12,7 @@ import mujoco
 import numpy as np
 from pathlib import Path
 
+from .mujoco_models import compile_models
 from envs.simulators.terrain import TerrainGeometry, TerrainPatch
 
 
@@ -32,13 +33,14 @@ class MujocoTerrain:
         box_count = 4 * capacity + 1 if capacity is not None else 0
         self.platform_names = tuple(f"__framework_platform_{i}" for i in range(box_count))
         self.platforms: list[tuple[tuple[float, float, float], ...]] = [()] * num_envs
-        self.grids: list[np.ndarray] = []
+        self.grids = np.empty((num_envs, *geometry.grid_shape), dtype=np.float64)
 
 
     def build_models(
         self,
         path: Path,
         floor_names: tuple[str, ...],
+        textured_env: int | None = None,
     ) -> list:
 
         if len(floor_names) != 1:
@@ -133,7 +135,7 @@ class MujocoTerrain:
                 size=[half_x, half_y, 1.5 * self.bound],
                 **floor_properties
             )
-        models = [spec.compile() for _ in range(self.num_envs)]
+        models = compile_models(spec, self.num_envs, textured_env)
         self.hfield_id = int(models[0].geom_dataid[self.geom_id])
         self.platform_ids = [models[0].geom(name).id for name in self.platform_names]
         for model in models:
@@ -141,7 +143,7 @@ class MujocoTerrain:
             # Buffer allocation starts flat; the environment supplies geometry.
             start = model.hfield_adr[self.hfield_id]
             model.hfield_data[start:start + nrow * ncol] = .5
-            self.grids.append(np.full((nrow, ncol), self.origin[2], dtype=np.float64))
+        self.grids.fill(self.origin[2])
         return models
 
 
@@ -185,6 +187,9 @@ class MujocoTerrain:
         bottom = -2 * self.bound
         for i, geom in enumerate(self.platform_ids):
             x, y, hx, hy, z = boxes[i] if i < len(boxes) else (0., 0., .001, .001, -1.5 * self.bound)
+            active = i < len(boxes)
+            model.geom_contype[geom] = model.geom_contype[self.geom_id] if active else 0
+            model.geom_conaffinity[geom] = model.geom_conaffinity[self.geom_id] if active else 0
             model.geom_sameframe[geom] = 0
             model.geom_pos[geom] = self.origin + [x, y, (z + bottom) / 2]
             model.geom_size[geom] = [hx, hy, (z - bottom) / 2]
@@ -210,36 +215,33 @@ class MujocoTerrain:
 
     def heights(
         self,
-        env_id: int,
+        env_ids: list[int],
         xy: np.ndarray,
     ) -> np.ndarray:
-        """Interpolate the exact lower-left/upper-right collision triangles."""
+        """Interpolate collision triangles for all selected environments and points."""
 
-        grid = self.grids[env_id]
         half = np.asarray(self.geometry.patch_size) / 2
         local = xy - self.origin[:2]
-        if not np.isfinite(local).all():
-            raise ValueError("Ground query contains non-finite coordinates.")
-
-        result = np.full(len(xy), self.origin[2], dtype=np.float64)
-        result[np.any(np.abs(local) > self.outer_half_size, axis=1)] = np.nan
-
-        inside = np.all(np.abs(local) <= half, axis=1)
-        local = local[inside]
-        uv = (np.clip(local, -half, half) + half) / (2 * half) * np.array([grid.shape[1] - 1, grid.shape[0] - 1])
-        i = np.minimum(uv[:, 0].astype(int), grid.shape[1] - 2)
-        j = np.minimum(uv[:, 1].astype(int), grid.shape[0] - 2)
-        u, v = uv[:, 0] - i, uv[:, 1] - j
-        a, b, c, d = grid[j, i], grid[j, i + 1], grid[j + 1, i + 1], grid[j + 1, i]
-        result[inside] = np.where(u >= v, a + u * (b - a) + v * (c - b),
-                                 a + u * (c - d) + v * (d - a))
-        platforms = self.platforms[env_id]
-        if platforms:
-            result[inside] = self.origin[2]
-            absolute_xy = np.abs(xy - self.origin[:2])
-            previous = 0.
-            for hx, hy, top in platforms:
-                within = absolute_xy <= (hx, hy) if top >= previous else absolute_xy < (hx, hy)
-                result[within.all(axis=1)] = self.origin[2] + top
-                previous = top
+        rows, cols = self.geometry.grid_shape
+        uv = (np.clip(local, -half, half) + half) / (2 * half) * [cols - 1, rows - 1]
+        i = np.minimum(uv[..., 0].astype(int), cols - 2)
+        j = np.minimum(uv[..., 1].astype(int), rows - 2)
+        u, v = uv[..., 0] - i, uv[..., 1] - j
+        ids = np.asarray(env_ids, dtype=np.intp)[:, None]
+        a, b = self.grids[ids, j, i], self.grids[ids, j, i + 1]
+        c, d = self.grids[ids, j + 1, i + 1], self.grids[ids, j + 1, i]
+        result = np.where(u >= v, a + u * (b - a) + v * (c - b),
+                          a + u * (c - d) + v * (d - a))
+        result[np.any(np.abs(local) > half, axis=-1)] = self.origin[2]
+        for row, env_id in enumerate(env_ids):
+            platforms = self.platforms[env_id]
+            if platforms:
+                result[row].fill(self.origin[2])
+                absolute_xy = np.abs(local[row])
+                previous = 0.
+                for hx, hy, top in platforms:
+                    within = absolute_xy <= (hx, hy) if top >= previous else absolute_xy < (hx, hy)
+                    result[row, within.all(axis=1)] = self.origin[2] + top
+                    previous = top
+        result[np.any(np.abs(local) > self.outer_half_size, axis=-1)] = np.nan
         return result

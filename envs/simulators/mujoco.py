@@ -22,6 +22,7 @@ from functools import partial
 from .base import BaseSimulator
 from .terrain import TerrainGeometry, TerrainPatch, TerrainSpawnGeometry
 from .mujoco_rays import MujocoRayQuery
+from .mujoco_models import compile_models
 from .mujoco_terrain import MujocoTerrain
 from .state import SimulatorState, SimulatorStateManager
 from .utils import ModelContext
@@ -83,6 +84,7 @@ class MujocoSimulator(BaseSimulator):
         self.model_path: Path
         self.sim_dt: float
         self.frame_skip: int
+        self.playback_only_textures = False
         self.step_workers: int = 1
         self.foot_geom_names: tuple[str, ...]
         self.floor_geom_names: tuple[str, ...]
@@ -127,6 +129,7 @@ class MujocoSimulator(BaseSimulator):
         terrain_geometry: TerrainGeometry | None | object = _TERRAIN_UNCHANGED,
         friction_enabled: bool | None = None,  # Unused by MuJoCo. Accepted for task compatibility.
         simulator_state_manager_config: Mapping[str, object] | None = None,
+        playback_only_textures: bool | None = None,
     ) -> None:
 
         state_manager_config = self._get_simulator_state_manager_config(
@@ -179,6 +182,13 @@ class MujocoSimulator(BaseSimulator):
             ),
         )
 
+        if playback_only_textures is not None:
+            if not isinstance(playback_only_textures, bool):
+                raise TypeError("playback_only_textures must be a bool.")
+            self.playback_only_textures = playback_only_textures
+        elif model_path is not None:
+            self.playback_only_textures = False
+
         self._shutdown_step_executor()
         if self.step_workers > 1:
             self._step_executor = ThreadPoolExecutor(
@@ -209,18 +219,28 @@ class MujocoSimulator(BaseSimulator):
 
         self._terrain_render_dirty = False
         self._ray_query = None
+        textured_env = (
+            self.playback_env_index if self.playback_only_textures
+            else None
+        )
         if self.terrain_geometry is None:
             self._terrain = None
-            self.models = [
-                mujoco.MjModel.from_xml_path(str(self.model_path))  # pyright: ignore[reportAttributeAccessIssue]
-                for _ in range(self.num_envs)
-            ]
+            if textured_env is None:
+                self.models = [
+                    mujoco.MjModel.from_xml_path(str(self.model_path))  # pyright: ignore[reportAttributeAccessIssue]
+                    for _ in range(self.num_envs)
+                ]
+            else:
+                spec = mujoco.MjSpec.from_file(str(self.model_path))  # pyright: ignore[reportAttributeAccessIssue]
+                self.models = compile_models(spec, self.num_envs, textured_env)
         else:
             self._terrain = MujocoTerrain(
                 self.terrain_geometry,
                 self.num_envs,
             )
-            self.models = self._terrain.build_models(self.model_path, self.floor_geom_names)
+            self.models = self._terrain.build_models(
+                self.model_path, self.floor_geom_names, textured_env,
+            )
         self._friction_geom_ids: tuple[int, ...] = ()
         self._baseline_sliding_friction: tuple[np.ndarray, ...] = ()
         for model in self.models:
@@ -712,7 +732,7 @@ class MujocoSimulator(BaseSimulator):
             self._terrain.validate_patch(patch)
         old_heights = [self.models[env_id].hfield_data.copy() for env_id in env_ids_list]
         old_platforms = [self._terrain.platforms[i] for i in env_ids_list]
-        old_grids = [self._terrain.grids[env_id] for env_id in env_ids_list]
+        old_grids = self._terrain.grids[env_ids_list]
 
         try:
             for env_id, patch in zip(env_ids_list, patches):
@@ -917,9 +937,7 @@ class MujocoSimulator(BaseSimulator):
         if self._terrain is None:
             return super().get_ground_heights(xy, env_ids)
         points = xy.detach().cpu().double().numpy()
-        result = np.empty(xy.shape[:2], dtype=np.float64)
-        for row, env_id in enumerate(env_ids_list):
-            result[row] = self._terrain.heights(env_id, points[row])
+        result = self._terrain.heights(env_ids_list, points)
         return torch.as_tensor(result, dtype=xy.dtype, device=xy.device)
 
 
@@ -1365,15 +1383,13 @@ class MujocoSimulator(BaseSimulator):
         
         geom_xvel = numpy_buffers.geom_xvel
         for row, (model, data) in enumerate(zip(models, datas)):
-            for geom_id in range(model.ngeom):
-                mujoco.mj_objectVelocity(  # pyright: ignore[reportAttributeAccessIssue]
-                    model,
-                    data,
-                    mujoco.mjtObj.mjOBJ_GEOM,  # pyright: ignore[reportAttributeAccessIssue]
-                    geom_id,
-                    geom_xvel[row, geom_id],
-                    0,
-                )
+            # cvel is world-oriented and referenced to the kinematic tree's
+            # centre of mass. Translate each twist to its geom centre.
+            bodies = model.geom_bodyid
+            twists = data.cvel[bodies]
+            offsets = data.geom_xpos - data.subtree_com[model.body_rootid[bodies]]
+            geom_xvel[row, :, :3] = twists[:, :3]
+            geom_xvel[row, :, 3:] = twists[:, 3:] + np.cross(twists[:, :3], offsets)
 
         return self._publish_state_fields(
             ("geom_xvel",),
@@ -1389,59 +1405,18 @@ class MujocoSimulator(BaseSimulator):
         datas,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         
-        contact_pairs = []
-        contact_force_arrays = []
-
-        for model, data in zip(models, datas):
-            pairs = np.empty((data.ncon, 2), dtype=np.int64)
-            forces = np.empty((data.ncon, 6), dtype=np.float64)
-
+        max_contacts = max((data.ncon for data in datas), default=0)
+        pairs = np.full((len(datas), max_contacts, 2), -1, dtype=np.int64)
+        forces = np.zeros((len(datas), max_contacts, 6), dtype=np.float64)
+        for row, (model, data) in enumerate(zip(models, datas)):
+            pairs[row, :data.ncon] = data.contact.geom
             for contact_index in range(data.ncon):
-                contact = data.contact[contact_index]
-                pairs[contact_index] = (contact.geom1, contact.geom2)
                 mujoco.mj_contactForce(  # pyright: ignore[reportAttributeAccessIssue]
-                    model,
-                    data,
-                    contact_index,
-                    forces[contact_index],
+                    model, data, contact_index, forces[row, contact_index],
                 )
 
-            contact_pairs.append(pairs)
-            contact_force_arrays.append(forces)
-
-        max_contacts = max(
-            (pairs.shape[0] for pairs in contact_pairs),
-            default=0,
+        contact_geom_ids = torch.as_tensor(pairs, device=self.context.device)
+        contact_forces = torch.as_tensor(
+            forces, dtype=self.context.dtype, device=self.context.device,
         )
-
-        contact_geom_ids = torch.full(
-            (len(datas), max_contacts, 2),
-            -1,
-            dtype=torch.long,
-            device=self.context.device,
-        )
-
-        contact_forces = torch.zeros(
-            (len(datas), max_contacts, 6),
-            dtype=self.context.dtype,
-            device=self.context.device,
-        )
-        
-        for row, pairs in enumerate(contact_pairs):
-            if pairs.shape[0] > 0:
-                contact_geom_ids[row, :pairs.shape[0]] = (
-                    torch.as_tensor(
-                        pairs,
-                        dtype=torch.long,
-                        device=self.context.device,
-                    )
-                )
-                contact_forces[row, :pairs.shape[0]] = (
-                    torch.as_tensor(
-                        contact_force_arrays[row],
-                        dtype=self.context.dtype,
-                        device=self.context.device,
-                    )
-                )
-
         return contact_geom_ids, contact_forces

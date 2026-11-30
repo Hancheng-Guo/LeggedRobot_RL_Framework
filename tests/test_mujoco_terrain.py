@@ -779,3 +779,23 @@ def test_stair_riser_contact_and_local_restore(runtime_context, count):
                    and abs(c.frame[0]) > .99 for c in data.contact)
     finally:
         sim.close()
+
+def test_replica_textures_preserve_playback_and_independent_physics(tmp_path):
+    from PIL import Image
+    from envs.simulators.mujoco_models import compile_models
+
+    Image.new("RGB", (16, 16), "red").save(tmp_path / "robot.png")
+    path = tmp_path / "robot.xml"
+    path.write_text(
+        '<mujoco><asset><texture name="tex" type="2d" file="robot.png"/>'
+        '<material name="mat" texture="tex"/></asset><worldbody>'
+        '<geom name="floor" type="plane" size="1 1 .1" material="mat"/>'
+        '</worldbody></mujoco>', encoding="utf-8",
+    )
+    models = compile_models(mujoco.MjSpec.from_file(str(path)), 3, 1)
+    assert [int(model.tex_width[0]) for model in models] == [2, 16, 2]
+    for model in models:
+        np.testing.assert_array_equal(model.geom_size, models[1].geom_size)
+        np.testing.assert_array_equal(model.geom_matid, models[1].geom_matid)
+    models[0].geom_friction[0, 0] = 7
+    assert all(model.geom_friction[0, 0] != 7 for model in models[1:])

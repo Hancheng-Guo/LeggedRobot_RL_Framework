@@ -15,6 +15,7 @@ model_path: ./assets/unitree_go1/MJCF/scene.xml # 必填
 sim_dt: 0.002                                  # 必填，> 0
 frame_skip: 10                                 # 必填，正整数
 step_workers: 8                                # 可选，并行推进环境的线程数；默认 1
+playback_only_textures: false                  # 可选，设置为 true 时仅播放环境加载完整的文件型 2D 贴图
 render_mode: rgb_array                         # null | human | rgb_array
 foot_geom_names: [FR, FL, RR, RL]              # 足端 geom 名称
 leg_joint_names: [FR_thigh_joint, FR_calf_joint, FL_thigh_joint, FL_calf_joint, RR_thigh_joint, RR_calf_joint, RL_thigh_joint, RL_calf_joint] # 大腿与小腿关节名
@@ -24,6 +25,8 @@ reset_keyframe: home                           # 可选，MJCF keyframe 名
 ```
 
 控制周期为 `sim_dt × frame_skip`。`rgb_array` 用于无窗口录制，`human` 用于交互显示。
+
+多环境训练时可设置 `playback_only_textures` 为 `true`，播放环境加载原始纹理，其他环境以 2×2 色块替代文件型 2D 纹理，保留材质索引、视觉网格和独立的碰撞模型。若自行渲染每个环境的彩色图像，使用默认值 `false`。ANYmal C 的内存与吞吐数据见[地形交付验收](../tests/manual/results/terrain_delivery/README.md)。
 
 ## 6.2 Isaac Sim 基础配置
 

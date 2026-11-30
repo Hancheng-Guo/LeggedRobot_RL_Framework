@@ -329,6 +329,8 @@ def main():
     parser.add_argument("phase", choices=["source", "resume", "baseline", "benchmark", "plane", "slope", "geometry", "timing", "timing_slow", "timing_sync"])
     parser.add_argument("--output", type=Path, required=True)
     terrains = parser.add_mutually_exclusive_group()
+    terrains.add_argument("--task-config", type=Path, help="Use an existing task YAML for ANYmal C acceptance")
+    terrains.add_argument("--flat", action="store_true", help="Run ANYmal C on its original plane")
     terrains.add_argument("--fixed-slope", action="store_true", help="Use only slope tiles for ANYmal C acceptance")
     terrains.add_argument("--stairs", action="store_true", help="Use randomized stairs with an ANYmal C landing")
     parser.add_argument("--play-scan", action="store_true", help="Display live rays in the geometry phase")
@@ -343,6 +345,14 @@ def main():
     sim["render_mode"] = "rgb_array"
     task_name = "unitree_go1_standing" if go1 else "anymal_c_phase"
     task = load_yaml(ROOT / f"configs/tasks/locomotion_{task_name}.yaml")
+    if args.task_config:
+        if go1:
+            parser.error("--task-config requires an ANYmal C phase")
+        task = load_yaml(args.task_config)
+    if args.flat:
+        if args.phase not in ("source", "resume"):
+            parser.error("--flat is for the ANYmal C source and resume phases")
+        task["randomization_manager_config"]["terms"].clear()
     if args.stairs or args.fixed_slope:
         if go1:
             parser.error("Terrain overrides require an ANYmal C phase")

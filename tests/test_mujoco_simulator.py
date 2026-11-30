@@ -97,6 +97,25 @@ def test_scan_capture_uses_geometry_at_integrated_pose(runtime_context, monkeypa
         simulator.close()
 
 
+def test_geom_world_velocities_match_native_queries(runtime_context):
+    simulator = _configure_go1_simulator(runtime_context, num_envs=2)
+    try:
+        for row, (model, data) in enumerate(zip(simulator.models, simulator.datas)):
+            data.qvel[:] = np.linspace(-1, 2, model.nv) * (row + 1)
+            mujoco.mj_forward(model, data)  # pyright: ignore[reportAttributeAccessIssue]
+        state = simulator.get_state(torch.tensor([1, 0]))
+        for row, env_id in enumerate((1, 0)):
+            model, data = simulator.models[env_id], simulator.datas[env_id]
+            expected = np.empty((model.ngeom, 6))
+            for geom_id in range(model.ngeom):
+                mujoco.mj_objectVelocity(  # pyright: ignore[reportAttributeAccessIssue]
+                    model, data, mujoco.mjtObj.mjOBJ_GEOM, geom_id, expected[geom_id], 0,  # pyright: ignore[reportAttributeAccessIssue]
+                )
+            np.testing.assert_allclose(state.geom_xvel[row].cpu().numpy(), expected, atol=1e-6)
+    finally:
+        simulator.close()
+
+
 def test_mujoco_maps_named_leg_joints_to_qpos(runtime_context):
     simulator = _configure_go1_simulator(runtime_context)
     simulator.config_update(

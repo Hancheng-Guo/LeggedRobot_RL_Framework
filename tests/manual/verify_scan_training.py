@@ -65,6 +65,32 @@ def verify_stair_surfaces(env, isaac):
     return {"min_stair_height": min(central_heights), "max_stair_height": max(central_heights)}
 
 
+def verify_slope_surfaces(env):
+    """Check the assigned patch against world heights and native downward rays."""
+    sim = env.simulator
+    lower, upper = sim.get_ground_bounds()
+    centres = (lower + upper) / 2
+    patches = env.task.randomization_manager.terms["terrain"].patches
+    offsets, expected = [], []
+    for assignment in patches:
+        patch = assignment.geometry
+        cx, cy = len(patch.x) // 2, len(patch.y) // 2
+        vertices = [(cx, cy), (cx // 2, cy), (cx + cx // 2, cy),
+                    (cx, cy // 2), (cx, cy + cy // 2), (0, cy), (cx, 0)]
+        offsets.append([(patch.x[i], patch.y[j]) for i, j in vertices])
+        expected.append([patch.heights[j][i] for i, j in vertices])
+    heights = centres.new_tensor(expected)
+    xy = centres[:, None] + centres.new_tensor(offsets)
+    torch.testing.assert_close(sim.get_ground_heights(xy), heights, atol=5e-5, rtol=0)
+    state = sim.get_state()
+    torch.testing.assert_close(state.base_ground_height, heights[:, 0].to(state.base_ground_height))
+    origins = torch.cat((xy, torch.ones_like(xy[..., :1])), dim=-1)
+    down = origins.new_tensor([0., 0., -1.]).expand(*xy.shape[:2], 1, 3).contiguous()
+    distance = sim.query_ground_rays(origins, down, 2., None)
+    torch.testing.assert_close(distance[..., 0], 1 - heights, atol=5e-5, rtol=0)
+    return {"slope_centre_heights": heights[:, 0].tolist()}
+
+
 def verify_geometry(env, isaac, output, play_scan):
     from unittest.mock import patch
 
@@ -302,7 +328,9 @@ def main():
     parser.add_argument("backend", choices=["mujoco", "isaac_sim"])
     parser.add_argument("phase", choices=["source", "resume", "baseline", "benchmark", "plane", "slope", "geometry", "timing", "timing_slow", "timing_sync"])
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--stairs", action="store_true", help="Use randomized stairs with an ANYmal C landing")
+    terrains = parser.add_mutually_exclusive_group()
+    terrains.add_argument("--fixed-slope", action="store_true", help="Use only slope tiles for ANYmal C acceptance")
+    terrains.add_argument("--stairs", action="store_true", help="Use randomized stairs with an ANYmal C landing")
     parser.add_argument("--play-scan", action="store_true", help="Display live rays in the geometry phase")
     args = parser.parse_args()
     output = args.output.resolve() / args.backend
@@ -315,13 +343,16 @@ def main():
     sim["render_mode"] = "rgb_array"
     task_name = "unitree_go1_standing" if go1 else "anymal_c_phase"
     task = load_yaml(ROOT / f"configs/tasks/locomotion_{task_name}.yaml")
-    if args.stairs:
+    if args.stairs or args.fixed_slope:
         if go1:
-            parser.error("--stairs requires an ANYmal C phase")
+            parser.error("Terrain overrides require an ANYmal C phase")
         terrain = task["randomization_manager_config"]["terms"]["terrain"]
-        terrain["category"] = {"type": "Fixed", "params": {"values": {"stairs": {
+        values = {"slope": {"max_slope": .3}} if args.fixed_slope else {"stairs": {
             "max_slope": .5, "min_tread_width": .18, "max_tread_width": .30,
-        }}}}
+        }}
+        terrain["category"] = {"type": "Fixed", "params": {"values": values}}
+        if args.fixed_slope and args.phase == "geometry":
+            terrain["seed"] = 0  # The first two atlas variants have opposite signs.
     if go1:
         value = {} if args.phase == "plane" else {"max_slope": .3}
         task.setdefault("randomization_manager_config", {}).setdefault("terms", {})["terrain"] = {
@@ -374,6 +405,11 @@ def main():
         obs = env.reset()
         if args.stairs:
             record.update(verify_stair_surfaces(env, isaac))
+        if args.fixed_slope:
+            record.update(verify_slope_surfaces(env))
+            if args.phase == "geometry":
+                central_heights = record["slope_centre_heights"]
+                assert min(central_heights) < 0 < max(central_heights)
         if args.phase == "resume":
             state = env.simulator.get_state()
             expected = torch.load(output / "reset_scan.pt", map_location=device, weights_only=True)

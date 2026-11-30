@@ -281,12 +281,16 @@ def test_evaluation_freezes_joint_assignment_and_pending_requests(runtime_contex
         assert_equal(positions, backend.positions)
 
 
-def test_playback_projection_keeps_original_patch_identity(runtime_context, model_context):
-    task, backend = make_task(runtime_context, model_context)
+@pytest.mark.parametrize("axes", [
+    None,
+    {"category": {"type": "Fixed", "params": {"values": {"slope": {"max_slope": .3}}}}},
+], ids=["joint-curriculum", "fixed-slope"])
+def test_playback_projection_keeps_original_patch_identity(runtime_context, model_context, axes):
+    task, backend = make_task(runtime_context, model_context, axes=axes)
     reset(task, backend)
     terrain(task).request_reallocation(torch.tensor([2]))
     reset(task, backend, torch.tensor([2]))
-    playback, physical = make_task(runtime_context, model_context, num_envs=1)
+    playback, physical = make_task(runtime_context, model_context, num_envs=1, axes=axes)
     playback.load_checkpoint_state_dict(task.playback_state_dict(2))
     playback.set_training_mode(False)
     reset(playback, physical)

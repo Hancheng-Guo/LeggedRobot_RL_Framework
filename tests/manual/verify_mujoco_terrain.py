@@ -105,7 +105,9 @@ def main():
                       config=str(ROOT / "configs/simulators/mujoco_anymal_c_rgb_array.yaml"),
                       randomization_config=str(ROOT / "configs/tasks/locomotion_anymal_c_phase.yaml"),
                       phases=[])
-        reset_height = sim.get_state().qpos[:, 2].clone()
+        spawn_state = sim.get_state()
+        spawn_ground = sim.get_ground_heights(spawn_state.qpos[:, None, :2])[:, 0]
+        spawn_clearance = spawn_state.qpos[:, 2] - spawn_ground
         target_height = task_config["constants"]["base_target_height"]
         action = sim.model_context.actuator_default_ctrl.repeat(3, 1)
         for phase in ("safe_spawn", "outside_spawn_on_surface"):
@@ -118,7 +120,7 @@ def main():
                     mujoco.mj_forward(model, data)
                     feet_xy = data.geom_xpos[sim.model_context.foot_geom_ids.numpy(), :2]
                     heights = sim.get_ground_heights(torch.tensor(feet_xy[None]), torch.tensor([env_id]))
-                    data.qpos[2] = reset_height[env_id].item() + heights.max().item()
+                    data.qpos[2] = spawn_clearance[env_id].item() + heights.max().item()
                     mujoco.mj_forward(model, data)
             seen = torch.zeros(3, 4, dtype=torch.bool)
             times = []

@@ -325,7 +325,8 @@ def test_seed_override_and_reset_order_reproduce_geometry_and_spawn(runtime_cont
 def test_spawn_collision_footprint_stays_in_flat_safe_area(scenario):
     for _ in range(15):
         scenario.reset()
-        for model, data in zip(scenario.simulator.models, scenario.simulator.datas):
+        ground = scenario.simulator.get_ground_heights(torch.zeros(len(scenario.patches), 1, 2))[:, 0]
+        for model, data, spawn_height in zip(scenario.simulator.models, scenario.simulator.datas, ground.tolist()):
             robot_ids = np.flatnonzero((model.geom_bodyid != 0) &
                 ((model.geom_contype != 0) | (model.geom_conaffinity != 0)))
             for i in robot_ids:
@@ -333,7 +334,7 @@ def test_spawn_collision_footprint_stays_in_flat_safe_area(scenario):
                 centre = data.geom_xpos[i] + rotation @ model.geom_aabb[i, :3]
                 radius = np.abs(rotation) @ model.geom_aabb[i, 3:]
                 assert np.all(np.abs(centre[:2]) + radius[:2] <= .5 + 1e-7)
-                assert centre[2] - radius[2] >= .002 - 1e-7
+                assert centre[2] - radius[2] >= spawn_height + .002 - 1e-7
             for contact in data.contact:
                 assert contact.dist >= -1e-7
 
@@ -747,9 +748,9 @@ def test_stair_riser_contact_and_local_restore(runtime_context, count):
         adapter = sim._terrain
         assert adapter is not None
         checkpoint = scenario.term.checkpoint_state_dict()
-        assert checkpoint["version"] == 5
+        assert checkpoint["version"] == 6
         assert "stairs_version" not in checkpoint
-        checkpoint["version"] = 4
+        checkpoint["version"] = 5
         with pytest.raises(ValueError, match="version"):
             scenario.term.validate_checkpoint_state_dict(checkpoint)
         outer = .5 + count * .25

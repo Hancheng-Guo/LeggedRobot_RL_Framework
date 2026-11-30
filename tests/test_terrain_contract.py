@@ -164,7 +164,8 @@ def test_reference_geometry_bounds_spawn_and_reproducibility(kind):
         for i, x in enumerate(patch.geometry.x):
             if kind == "plane" or (abs(x) <= config.spawn_size[0] / 2
                                    and abs(y) <= config.spawn_size[1] / 2):
-                assert patch.geometry.heights[j][i] == 0
+                expected = heights[heights.shape[0] // 2, heights.shape[1] // 2].item() if kind == "slope" else 0.
+                assert patch.geometry.heights[j][i] == pytest.approx(expected)
     flat = generate_terrain_patch(config, 42, 3, difficulty=config.difficulty.values[0], terrain_type=tuple(config.category.values)[(3) % len(config.category.values)])
     assert all(h == 0 for row in flat.geometry.heights for h in row)
 
@@ -212,7 +213,7 @@ def test_reference_rough_golden_vertex_and_seed_override():
     assert patch == generate_terrain_patch(config, 0, 2, terrain_type=tuple(config.category.values)[(2) % len(config.category.values)])
 
 
-@pytest.mark.parametrize('version', [1,2,3,4])
+@pytest.mark.parametrize('version', [1,2,3,4,8])
 def test_terrain_checkpoint_rejects_previous_geometry_rules(version):
     allocations = TerrainAssignments(TerrainConfig(), 0, 2)
     old = allocations.state_dict()
@@ -231,9 +232,9 @@ def test_slope_coefficient_and_collision_triangle_gradients(patch_size, difficul
     slope_config = config.category.values['slope']
     assert isinstance(slope_config,SlopeTerrainConfig)
     heights, xs, ys = patch.geometry.heights, patch.geometry.x, patch.geometry.y
-    centre_row = heights[len(ys)//2]
-    axis_slope = max(abs((b-a)/(right-left))
-                     for a,b,left,right in zip(centre_row,centre_row[1:],xs,xs[1:]))
+    grid = torch.tensor(heights, dtype=torch.float64)
+    axis_slope = max(grid.diff(dim=1).abs().max().item() / (xs[1] - xs[0]),
+                     grid.diff(dim=0).abs().max().item() / (ys[1] - ys[0]))
     assert axis_slope == pytest.approx(.25949638722166 * difficulty)
     assert axis_slope <= slope_config.max_slope * difficulty + 1e-12
     for j in range(len(ys)-1):
@@ -247,19 +248,35 @@ def test_slope_coefficient_and_collision_triangle_gradients(patch_size, difficul
 
 
 @pytest.mark.parametrize('patch_id,sign', [(3,-1), (12,1)])
-def test_slope_has_one_sign_and_rises_or_falls_in_all_four_directions(patch_id, sign):
-    config = TerrainConfig.from_mapping(dict(spawn_size=[1.0, 1.0], category={'type': 'Fixed', 'params': {'values': {'slope': {'max_slope': 0.3}}}}))
-    patch = generate_terrain_patch(config,42,patch_id, terrain_type=tuple(config.category.values)[(patch_id) % len(config.category.values)])
-    heights = torch.tensor(patch.geometry.heights,dtype=torch.float64)
-    assert (heights * sign >= 0).all()
-    torch.testing.assert_close(heights,heights.flip(0),rtol=0,atol=1e-12)
-    torch.testing.assert_close(heights,heights.flip(1),rtol=0,atol=1e-12)
-    torch.testing.assert_close(heights,heights.T,rtol=0,atol=1e-12)
-    centre = len(patch.geometry.x)//2
-    for j,i in [(centre,7),(centre,33),(7,centre),(33,centre)]:
-        assert heights[j,i] * sign > 0
-    assert not heights[15:26,15:26].any()
-    assert not heights[[0,-1]].any() and not heights[:,[0,-1]].any()
+@pytest.mark.parametrize("patch_size,spawn_size", [((4., 4.), (1., 1.)), ((5.1, 3.7), (.74, 1.12))])
+def test_slope_is_monotone_from_spawn_to_every_edge(patch_id, sign, patch_size, spawn_size):
+    config = TerrainConfig.from_mapping(dict(
+        patch_size=patch_size, spawn_size=spawn_size,
+        category={"type": "Fixed", "params": {"values": {"slope": {"max_slope": .3}}}},
+    ))
+    patch = generate_terrain_patch(config, 42, patch_id, "slope").geometry
+    z = sign * torch.tensor(patch.heights, dtype=torch.float64)
+    cy, cx = z.shape[0] // 2, z.shape[1] // 2
+    assert z[cy, cx] < 0
+    assert not z[[0, -1]].any() and not z[:, [0, -1]].any()
+    for axis in (0, 1):
+        torch.testing.assert_close(z, z.flip((axis,)))
+        outward = z.narrow(axis, z.shape[axis] // 2, (z.shape[axis] + 1) // 2)
+        assert (outward.diff(dim=axis) >= 0).all()
+    # Every triangle touching the interior of the requested spawn area is flat.
+    for j, y in enumerate(patch.y[:-1]):
+        for i, x in enumerate(patch.x[:-1]):
+            if (x < spawn_size[0]/2 and patch.x[i+1] > -spawn_size[0]/2
+                    and y < spawn_size[1]/2 and patch.y[j+1] > -spawn_size[1]/2):
+                assert (z[j:j+2, i:i+2] == z[cy, cx]).all()
+
+
+def test_slope_requires_space_for_a_ramp_on_both_axes():
+    with pytest.raises(ValueError, match="full ramp cell"):
+        TerrainConfig.from_mapping(dict(
+            resolution=1., spawn_size=(2.5, .5), spawn_margin=0.,
+            category={"type": "Fixed", "params": {"values": {"slope": {"max_slope": .3}}}},
+        ))
 
 
 def test_invalid_allocation_checkpoint_schema_is_atomic():

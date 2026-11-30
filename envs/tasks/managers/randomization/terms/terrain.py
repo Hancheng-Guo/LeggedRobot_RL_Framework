@@ -61,12 +61,31 @@ def terrain_patch_seed(
     return int.from_bytes(hashlib.blake2b(payload, digest_size=8).digest(), "little")
 
 
+def _slope_ramp_cells(
+    length: float,
+    spawn_length: float,
+    cells: int,
+) -> int:
+    """Whole cells between the tile edge and the flat spawn rectangle."""
+
+    cell_width = length / cells
+    count = math.floor(math.nextafter(
+        (length - spawn_length) / (2 * cell_width), math.inf
+    ))
+    if count < 1:
+        raise ValueError(
+            "Slope terrain requires at least one full ramp cell on each side of the spawn area."
+        )
+    return count
+
+
 @dataclass(frozen=True)
 class TerrainConfig:
     """Shared terrain parameters; lengths are metres and slopes are rise/run.
 
-    Each type owns its weight and specific parameters. A
-    fixed seed overrides the runtime seed; None uses the runtime seed. The backends consume the same local geometry.
+    Each type owns its weight and specific parameters.
+    A fixed seed overrides the runtime seed. None uses the runtime seed.
+    The backends consume the same local geometry.
     """
 
     category: TerrainCategoryConfig = field(default_factory=TerrainCategoryConfig)
@@ -165,6 +184,9 @@ class TerrainConfig:
         if any(size <= 0 or size + 2 * spawn_margin >= length
                for size, length in zip(spawn_size, patch_size)):
             raise ValueError("terrain.spawn_size must fit inside the spawn margin.")
+        if "slope" in category.values:
+            for length, spawn in zip(patch_size, spawn_size):
+                _slope_ramp_cells(length, spawn, math.ceil(length / resolution))
         stairs = category.values.get("stairs")
         if isinstance(stairs, StairsTerrainConfig):
             stairs.step_count(
@@ -208,17 +230,10 @@ def generate_terrain_patch(
     terrain_type: str,
     difficulty: float = 1.0,
 ) -> TerrainAssignment:
-    """Deterministic reference geometry shared by future backend adapters.
+    """Generate shared local collision geometry with a flat spawn rectangle.
 
-    Resolution is a maximum cell size (ceil(size/resolution) equal cells).
-    Rough vertices are independent uniform heights in +/- max_height*difficulty;
-    slope rises in all four directions outside the spawn area when positive,
-    and falls in all four directions when negative.
-    Vertices within one cell of the spawn rectangle are zero, guaranteeing that
-    all triangles intersecting that rectangle are flat. Slope resumes outside
-    that plateau and returns to zero at the patch perimeter to meet the exterior
-    flat ground. max_slope bounds the sampled coefficient, not the total gradient
-    magnitude of collision triangles, which can combine x and y gradients.
+    Positive slope coefficients place the spawn below the perimeter. Both
+    axes reach zero at their edges; the shorter ramp sets the central depth.
     """
     difficulty = difficulty_value(difficulty)
     seed = terrain_patch_seed(config.effective_seed(runtime_seed), patch_id)
@@ -234,18 +249,14 @@ def generate_terrain_patch(
 
     if isinstance(type_config, SlopeTerrainConfig):
         slope = (2 * _uniform(seed, "slope") - 1) * type_config.max_slope * difficulty
-        for py in y:
-            row = []
-            for px in x:
-                distance_from_spawn = max(abs(px) - safe_x, abs(py) - safe_y)
-                distance_to_x_edge = config.patch_size[0] / 2 - abs(px)
-                distance_to_y_edge = config.patch_size[1] / 2 - abs(py)
-                run = max(
-                    0.,
-                    min(distance_from_spawn, distance_to_x_edge, distance_to_y_edge)
-                )
-                row.append(slope * run)
-            rows.append(tuple(row))
+        ramp_x = _slope_ramp_cells(config.patch_size[0], config.spawn_size[0], nx)
+        ramp_y = _slope_ramp_cells(config.patch_size[1], config.spawn_size[1], ny)
+        centre_height = -slope * min(ramp_x * dx, ramp_y * dy)
+        # Fractions increase from zero at each edge to one on the plateau.
+        fraction_x = [min(i, nx - i, ramp_x) / ramp_x for i in range(nx + 1)]
+        for j in range(ny + 1):
+            fraction_y = min(j, ny - j, ramp_y) / ramp_y
+            rows.append(tuple(centre_height * min(fx, fraction_y) for fx in fraction_x))
     elif isinstance(type_config, RoughTerrainConfig):
         for j, py in enumerate(y):
             row = []
@@ -462,7 +473,7 @@ class TerrainAssignments:
 
     def state_dict(self) -> dict[str, Any]:
         return dict(
-            version=8,
+            version=9,
             config=self.config.to_mapping(),
             seed=self.seed,
             num_envs=self.num_envs,
@@ -492,7 +503,7 @@ class TerrainAssignments:
         ):
             raise ValueError("Invalid terrain allocation checkpoint schema.")
         if (
-            state.get("version") != 8
+            state.get("version") != 9
             or state.get("num_envs") != self.num_envs
             or state.get("seed") != self.seed
         ):
@@ -778,7 +789,7 @@ class TerrainRandomizationTerm(BaseRandomizationTerm):
             raise RuntimeError("Cannot checkpoint an unfinished terrain reset.")
         return {
             "type": type(self).__name__,
-            "version": 5,
+            "version": 6,
             "config": self.config.to_mapping(),
             "axes": {
                 "category": self.category.checkpoint_state_dict(),
@@ -802,7 +813,7 @@ class TerrainRandomizationTerm(BaseRandomizationTerm):
                 "Randomization checkpoint term type does not match configuration."
             )
         if (
-            state.get("version") != 5
+            state.get("version") != 6
             or state.get("num_envs") != self.num_envs
             or state.get("seed") != self.config.effective_seed(self.context.seed)
             or state.get("terrain_layout") != self._terrain_layout

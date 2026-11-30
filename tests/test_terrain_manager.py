@@ -361,7 +361,7 @@ def test_requirements_reject_conflicting_resources(runtime_context, monkeypatch)
 
 def test_physical_patch_contains_only_geometry():
     from dataclasses import fields
-    assert [f.name for f in fields(TerrainPatch)] == ["x", "y", "heights"]
+    assert [f.name for f in fields(TerrainPatch)] == ["x", "y", "heights", "extra_platform"]
 
 
 @pytest.mark.parametrize("ids", [None, torch.tensor([2, 0])], ids=["full", "partial"])

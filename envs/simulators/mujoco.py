@@ -39,6 +39,7 @@ class _MujocoResetSnapshot:
     datas: tuple[Any, ...]
     hfields: tuple[np.ndarray, ...]
     grids: tuple[np.ndarray, ...]
+    platforms: tuple[tuple[tuple[float, float, float], ...], ...]
 
 
 @dataclass
@@ -441,7 +442,11 @@ class MujocoSimulator(BaseSimulator):
                 requested_names=(
                     self.floor_geom_names
                     if self._terrain is None
-                    else self.floor_geom_names + self._terrain.peripheral_geom_names
+                    else (
+                        self.floor_geom_names
+                        + self._terrain.peripheral_geom_names
+                        + self._terrain.platform_names
+                    )
                 ),
             ),
         )
@@ -706,18 +711,21 @@ class MujocoSimulator(BaseSimulator):
         for patch in patches:
             self._terrain.validate_patch(patch)
         old_heights = [self.models[env_id].hfield_data.copy() for env_id in env_ids_list]
+        old_platforms = [self._terrain.platforms[i] for i in env_ids_list]
         old_grids = [self._terrain.grids[env_id] for env_id in env_ids_list]
 
         try:
             for env_id, patch in zip(env_ids_list, patches):
                 with self._viewer_lock(env_id):
                     self._terrain.grids[env_id] = self._terrain.install(self.models[env_id], patch)
+                    self._set_platforms(env_id, patch.extra_platform)
             self._terrain_changed(env_ids_list)
 
         except Exception as error:
-            for env_id, heights, grid in zip(env_ids_list, old_heights, old_grids):
+            for env_id, heights, grid, platforms in zip(env_ids_list, old_heights, old_grids, old_platforms):
                 with self._viewer_lock(env_id):
                     self.models[env_id].hfield_data[:] = heights
+                    self._set_platforms(env_id, platforms)
                     self._terrain.grids[env_id] = grid
             try:
                 self._terrain_changed(env_ids_list)
@@ -729,20 +737,42 @@ class MujocoSimulator(BaseSimulator):
             raise
 
 
-    def _terrain_changed(self, env_ids_list: Sequence[int]) -> None:
+    def _set_platforms(
+        self,
+        env_id: int,
+        platforms: tuple[tuple[float, float, float], ...],
+    ) -> None:
+        assert self._terrain is not None
+        if self._terrain.platform_names:
+            self._terrain.set_platforms(self.models[env_id], platforms)
+            self._terrain.platforms[env_id] = platforms
+            mujoco.mj_forward(self.models[env_id], self.datas[env_id])  # pyright: ignore[reportAttributeAccessIssue]
+
+
+    def _terrain_changed(
+        self,
+        env_ids_list: Sequence[int],
+    ) -> None:
         if self.playback_env_index in env_ids_list:
             self._terrain_render_dirty = True
             if self.viewer is not None and self._terrain is not None:
                 self.viewer.update_hfield(self._terrain.hfield_id)
 
 
-    def capture_reset_state(self, env_ids_tensor: torch.Tensor) -> object:
+    def capture_reset_state(
+        self,
+        env_ids_tensor: torch.Tensor,
+    ) -> object:
         env_ids_tuple = tuple(self._validated_env_ids(env_ids_tensor))
         return _MujocoResetSnapshot(
             env_ids_tuple=env_ids_tuple,
             models=tuple(self.models[env_id] for env_id in env_ids_tuple),
             datas=tuple(copy(self.datas[env_id]) for env_id in env_ids_tuple),
             hfields=tuple(self.models[env_id].hfield_data.copy() for env_id in env_ids_tuple),
+            platforms=(
+                () if self._terrain is None
+                else tuple(self._terrain.platforms[i] for i in env_ids_tuple)
+            ),
             grids=(
                 () if self._terrain is None
                 else tuple(self._terrain.grids[env_id].copy() for env_id in env_ids_tuple)
@@ -765,6 +795,8 @@ class MujocoSimulator(BaseSimulator):
             zip(state.env_ids_tuple, state.models, state.datas, state.hfields)
         ):
             with self._viewer_lock(env_id):
+                if self._terrain is not None:
+                    self._set_platforms(env_id, state.platforms[index])
                 model.hfield_data[:] = heights
                 mujoco.mj_copyData(self.datas[env_id], model, data)  # pyright: ignore[reportAttributeAccessIssue]
             if self._terrain is not None:

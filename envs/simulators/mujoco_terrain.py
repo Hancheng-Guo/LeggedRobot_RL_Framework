@@ -28,6 +28,10 @@ class MujocoTerrain:
         
         self.geometry = geometry
         self.num_envs = num_envs
+        capacity = geometry.platform_capacity
+        box_count = 4 * capacity + 1 if capacity is not None else 0
+        self.platform_names = tuple(f"__framework_platform_{i}" for i in range(box_count))
+        self.platforms: list[tuple[tuple[float, float, float], ...]] = [()] * num_envs
         self.grids: list[np.ndarray] = []
 
 
@@ -118,9 +122,22 @@ class MujocoTerrain:
                 size=[*half_size, .1],
                 **floor_properties,
             )
+        # Compile bounding volumes at maximum extent. Every active box is a subset.
+        for name in self.platform_names:
+            if spec.geom(name) is not None:
+                raise ValueError(f"Reserved terrain geom name already exists: {name}.")
+            spec.worldbody.add_geom(
+                name=name,
+                type=mujoco.mjtGeom.mjGEOM_BOX,
+                pos=self.origin + [0., 0., -self.bound / 2],
+                size=[half_x, half_y, 1.5 * self.bound],
+                **floor_properties
+            )
         models = [spec.compile() for _ in range(self.num_envs)]
         self.hfield_id = int(models[0].geom_dataid[self.geom_id])
+        self.platform_ids = [models[0].geom(name).id for name in self.platform_names]
         for model in models:
+            self.set_platforms(model, ())
             # Buffer allocation starts flat; the environment supplies geometry.
             start = model.hfield_adr[self.hfield_id]
             model.hfield_data[start:start + nrow * ncol] = .5
@@ -133,6 +150,7 @@ class MujocoTerrain:
         patch: TerrainPatch,
     ) -> None:
 
+        self.geometry.validate_platforms(patch.extra_platform)
         heights = np.asarray(patch.heights, dtype=np.float64)
         nrow, ncol = self.geometry.grid_shape
         half_x, half_y = (length / 2 for length in self.geometry.patch_size)
@@ -148,14 +166,40 @@ class MujocoTerrain:
             raise ValueError("Supplied terrain patch does not fit the collision geometry layout.")
 
 
+    def set_platforms(
+        self,
+        model: mujoco.MjModel,
+        platforms: tuple[tuple[float, float, float], ...],
+    ) -> None:
+        # Four disjoint boxes form each rectangular tread; one box closes the centre.
+        boxes = []
+        hx, hy = (size / 2 for size in self.geometry.patch_size)
+        top = 0.
+        for nx, ny, next_top in platforms:
+            for sign in (-1, 1):
+                boxes.append((sign * (hx + nx) / 2, 0., (hx - nx) / 2, hy, top))
+                boxes.append((0., sign * (hy + ny) / 2, nx, (hy - ny) / 2, top))
+            hx, hy, top = nx, ny, next_top
+        if platforms:
+            boxes.append((0., 0., hx, hy, top))
+        bottom = -2 * self.bound
+        for i, geom in enumerate(self.platform_ids):
+            x, y, hx, hy, z = boxes[i] if i < len(boxes) else (0., 0., .001, .001, -1.5 * self.bound)
+            model.geom_sameframe[geom] = 0
+            model.geom_pos[geom] = self.origin + [x, y, (z + bottom) / 2]
+            model.geom_size[geom] = [hx, hy, (z - bottom) / 2]
+
+
     def install(
         self,
-        model,
+        model: mujoco.MjModel,
         patch: TerrainPatch,
     ) -> np.ndarray:
 
         heights = np.asarray(patch.heights, dtype=np.float64)
         start = model.hfield_adr[self.hfield_id]
+        if patch.extra_platform:
+            heights = np.full_like(heights, -self.bound)
         count = heights.size
         # Writing compiled data avoids the XML compiler's row flip and automatic
         # min/max normalization. Both the shared grid and mjModel use y ascending.
@@ -189,4 +233,13 @@ class MujocoTerrain:
         a, b, c, d = grid[j, i], grid[j, i + 1], grid[j + 1, i + 1], grid[j + 1, i]
         result[inside] = np.where(u >= v, a + u * (b - a) + v * (c - b),
                                  a + u * (c - d) + v * (d - a))
+        platforms = self.platforms[env_id]
+        if platforms:
+            result[inside] = self.origin[2]
+            absolute_xy = np.abs(xy - self.origin[:2])
+            previous = 0.
+            for hx, hy, top in platforms:
+                within = absolute_xy <= (hx, hy) if top >= previous else absolute_xy < (hx, hy)
+                result[within.all(axis=1)] = self.origin[2] + top
+                previous = top
         return result

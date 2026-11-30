@@ -33,7 +33,40 @@ class RoughTerrainConfig:
     weight: float = 1.0
 
 
-TerrainTypeConfig: TypeAlias = PlaneTerrainConfig | SlopeTerrainConfig | RoughTerrainConfig
+@dataclass(frozen=True)
+class StairsTerrainConfig:
+    max_slope: float
+    min_tread_width: float
+    max_tread_width: float
+    num_steps: int | None = None
+    weight: float = 1.0
+
+    def step_count(
+        self,
+        width: float,
+        spawn_size: tuple[float, float],
+        patch_size: tuple[float, float],
+        border: float,
+    ) -> int:
+        run = min(
+            (patch - spawn) / 2
+            for patch, spawn in zip(patch_size, spawn_size)
+        ) - border
+        ratio = run / width
+        if not math.isfinite(ratio):
+            raise ValueError("Stair count exceeds the representable range.")
+        capacity = math.floor(math.nextafter(ratio, math.inf))
+        count = capacity if self.num_steps is None else self.num_steps
+        if not 1 <= count <= capacity:
+            raise ValueError(
+                "Stairs must fit between the spawn platform and the outer border."
+            )
+        return count
+
+
+TerrainTypeConfig: TypeAlias = (
+    PlaneTerrainConfig | SlopeTerrainConfig | RoughTerrainConfig | StairsTerrainConfig
+)
 
 
 def finite_number(
@@ -71,6 +104,8 @@ def _category_values(
             allowed.add("max_slope")
         elif name == "rough":
             allowed.add("max_height")
+        elif name == "stairs":
+            allowed.update(("max_slope", "min_tread_width", "max_tread_width", "num_steps"))
         elif name != "plane":
             raise ValueError(f"Unsupported terrain category: {name}.")
         if set(params) - allowed:
@@ -92,6 +127,21 @@ def _category_values(
             if height <= 0:
                 raise ValueError("terrain.category.rough.max_height must be positive.")
             result[name] = RoughTerrainConfig(max_height=height, weight=weight)
+        elif name == "stairs":
+            slope = finite_number(params.get("max_slope"), "category.stairs.max_slope")
+            low = finite_number(params.get("min_tread_width"), "category.stairs.min_tread_width")
+            high = finite_number(params.get("max_tread_width"), "category.stairs.max_tread_width")
+            count = params.get("num_steps")
+            if (
+                slope <= 0
+                or not 0 < low <= high
+                or (count is not None and (type(count) is not int or count < 1))
+            ):
+                raise ValueError(
+                    "Expected positive stair slope, ordered tread widths "
+                    "and positive num_steps or null."
+                )
+            result[name] = StairsTerrainConfig(slope, low, high, count, weight)
         else:
             result[name] = PlaneTerrainConfig(weight=weight)
 

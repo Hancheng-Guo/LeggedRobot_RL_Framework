@@ -733,3 +733,48 @@ def test_viewer_locks_only_playback_environment(scenario, monkeypatch, operation
             snapshot = backend.capture_reset_state(env_ids_tensor=ids)
             backend.restore_reset_state(snapshot)
         assert locks == (["lock"] if env_id == backend.playback_env_index else [])
+
+
+@pytest.mark.parametrize("count", [1, 3])
+def test_stair_riser_contact_and_local_restore(runtime_context, count):
+    stairs = {"max_slope": .5, "min_tread_width": .25, "max_tread_width": .25, "num_steps": count}
+    terrain = {"spawn_size": [1, 1], "category": {"type": "Fixed", "params": {
+        "values": {"stairs": stairs}}}}
+    scenario = configure(runtime_context, terrain=terrain)
+    sim = scenario.simulator
+    try:
+        scenario.reset()
+        adapter = sim._terrain
+        assert adapter is not None
+        checkpoint = scenario.term.checkpoint_state_dict()
+        assert checkpoint["version"] == 5
+        assert "stairs_version" not in checkpoint
+        checkpoint["version"] = 4
+        with pytest.raises(ValueError, match="version"):
+            scenario.term.validate_checkpoint_state_dict(checkpoint)
+        outer = .5 + count * .25
+        xy = torch.tensor([[[0., 0.], [outer, 0.], [outer + .01, 0.]]] * 3)
+        heights = sim.get_ground_heights(xy)
+        rise = scenario.patches[0].geometry.extra_platform[0][2]
+        torch.testing.assert_close(heights[0], torch.tensor([rise * count, max(0., rise), 0.]))
+        selected = torch.tensor([1])
+        saved = sim.capture_reset_state(selected)
+        flat = replace(scenario.patches[1].geometry, extra_platform=())
+        sim.apply_terrain(selected, [flat])
+        torch.testing.assert_close(sim.get_ground_heights(xy)[1], torch.zeros(3))
+        torch.testing.assert_close(sim.get_ground_heights(xy)[0], heights[0])
+        sim.restore_reset_state(saved)
+        torch.testing.assert_close(sim.get_ground_heights(xy), heights)
+        # Position a robot foot against the outer riser and inspect solver contacts.
+        model, data = sim.models[1], sim.datas[1]
+        foot = int(sim.model_context.foot_geom_ids[0])
+        radius = model.geom_size[foot, 0]
+        sign = np.sign(scenario.patches[1].geometry.extra_platform[0][2])
+        top = scenario.patches[1].geometry.extra_platform[0][2]
+        target = np.array([outer + sign * radius / 2, 0., top / 2])
+        data.qpos[:3] += target - data.geom_xpos[foot]
+        mujoco.mj_forward(model, data)
+        assert any(foot in (c.geom1, c.geom2) and any(g in adapter.platform_ids for g in (c.geom1, c.geom2))
+                   and abs(c.frame[0]) > .99 for c in data.contact)
+    finally:
+        sim.close()

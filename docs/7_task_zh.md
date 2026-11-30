@@ -370,6 +370,9 @@ randomization_manager_config:
 - **`plane`**：平坦地面。和其他类别混用时，以零高度地块参与采样。
 - **`slope`**：坡地，并在中央留出平坦出生区，区外沿 X、Y 两轴的正负方向同时抬升或降低，外缘回到零高度。实际采样系数在 `[-max_slope × difficulty, +max_slope × difficulty)` 内均匀抽取。`max_slope` 控制采样系数上限，双轴叠加后的实际坡度另由网格决定。
 - **`rough`**：粗糙地面，在出生区及其相邻一圈网格之外，使各顶点高度在 `[-max_height × difficulty, +max_height × difficulty)` 内独立均匀采样。外缘回到零高度，与周围地面衔接。
+- **`stairs`** 从中央出生平台向四周逐级回到原地面。每块独立均匀抽取斜率系数（范围为 `±max_slope × difficulty`）和踏面宽度（`min_tread_width` 至 `max_tread_width`，单位 m）。正斜率生成凹陷，负斜率生成凸起。每级向外的高差为斜率乘以宽度，难度为零时整块齐平。共边处查询较高踏面。
+
+  例如 `stairs: {max_slope: 0.5, min_tread_width: 0.18, max_tread_width: 0.30}`。同一块各级等宽，两个宽度相等时固定。每侧预留 `resolution` 米的外缘衔接带。从出生矩形到衔接带，取 X、Y 方向较短的可铺距离，除以抽到的宽度并向下取整，即为自动级数。省略 `num_steps` 或写 `null` 使用自动级数；显式正整数固定级数。最大候选宽度须能容纳指定级数（自动模式至少一级）。
 
 | `terrain` 下的参数 | 含义 | 默认值 |
 |---|---|---|

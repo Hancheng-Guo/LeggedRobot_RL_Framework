@@ -14,6 +14,57 @@ from verify_command_curriculum import VerifyFinite, configure
 from utils import Component, ComponentInfo, RuntimeContext, load_yaml
 
 
+def verify_stair_surfaces(env, isaac):
+    """Compare generated surfaces to native ground observations and wall hits."""
+    sim = env.simulator
+    lower, upper = sim.get_ground_bounds()
+    centres = (lower + upper) / 2
+    patches = env.task.randomization_manager.terms["terrain"].patches
+    state = sim.get_state()
+    expected_spawn_ground = centres.new_tensor([patch.geometry.extra_platform[-1][2] for patch in patches])
+    assert state.ground_valid.all()
+    torch.testing.assert_close(state.base_ground_height, expected_spawn_ground.to(state.base_ground_height))
+    torch.testing.assert_close(
+        state.foot_ground_heights,
+        expected_spawn_ground[:, None].to(state.foot_ground_heights).expand_as(state.foot_ground_heights),
+    )
+    if isaac:
+        # All prebuilt variants are reachable on the shared collision mesh.
+        terrain = sim._require_backend()._terrain
+        samples = [(0, terrain.origins[index, :2].to(centres), terrain.get_patch(key).extra_platform)
+                   for key, index in terrain._region_ids.items() if key[0] == "stairs"]
+    else:
+        samples = [(i, centres[i], patch.geometry.extra_platform) for i, patch in enumerate(patches)]
+    central_heights = []
+    for i, centre, tiers in samples:
+        central_heights.append(tiers[-1][2])
+        hx, _, top = tiers[0]
+        ids = torch.tensor([i], device=centres.device)
+        expected = centres.new_tensor([tiers[-1][2], top, 0.])
+        width = hx - tiers[1][0] if len(tiers) > 1 else hx
+        xy = centre + centres.new_tensor([[0., 0.], [hx - width / 2, 0.], [hx + .02, 0.]])
+        heights = sim.get_ground_heights(xy[None], ids)[0]
+        torch.testing.assert_close(heights, expected, atol=2e-5, rtol=0)
+        starts = torch.cat((xy, torch.ones_like(expected[:, None])), dim=1)[None]
+        down = starts.new_tensor([0., 0., -1.]).expand(1, 3, 1, 3)
+        distances = sim.query_ground_rays(starts, down, 2., ids)
+        torch.testing.assert_close(distances.flatten(), 1 - expected, atol=2e-5, rtol=0)
+        sign = 1 if top > 0 else -1
+        start = starts[:, :1].clone()
+        start[0, 0] = centres.new_tensor([0., 0., top / 2])
+        start[0, 0, :2] += centre + centres.new_tensor([hx + sign * .02, 0.])
+        direction = starts.new_tensor([-sign, 0., 0.]).reshape(1, 1, 1, 3)
+        distance = sim.query_ground_rays(start, direction, .1, ids)
+        torch.testing.assert_close(distance, torch.full_like(distance, .02), atol=2e-5, rtol=0)
+        if isaac:
+            from omni.physx import get_physx_scene_query_interface
+            hit = get_physx_scene_query_interface().raycast_closest(
+                tuple(start.flatten().tolist()), (-sign, 0., 0.), .1)
+            assert hit["hit"] and abs(hit["distance"] - .02) < 2e-5
+    assert min(central_heights) < 0 < max(central_heights)
+    return {"min_stair_height": min(central_heights), "max_stair_height": max(central_heights)}
+
+
 def verify_geometry(env, isaac, output, play_scan):
     from unittest.mock import patch
 
@@ -251,6 +302,7 @@ def main():
     parser.add_argument("backend", choices=["mujoco", "isaac_sim"])
     parser.add_argument("phase", choices=["source", "resume", "baseline", "benchmark", "plane", "slope", "geometry", "timing", "timing_slow", "timing_sync"])
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--stairs", action="store_true", help="Use randomized stairs with an ANYmal C landing")
     parser.add_argument("--play-scan", action="store_true", help="Display live rays in the geometry phase")
     args = parser.parse_args()
     output = args.output.resolve() / args.backend
@@ -263,6 +315,13 @@ def main():
     sim["render_mode"] = "rgb_array"
     task_name = "unitree_go1_standing" if go1 else "anymal_c_phase"
     task = load_yaml(ROOT / f"configs/tasks/locomotion_{task_name}.yaml")
+    if args.stairs:
+        if go1:
+            parser.error("--stairs requires an ANYmal C phase")
+        terrain = task["randomization_manager_config"]["terms"]["terrain"]
+        terrain["category"] = {"type": "Fixed", "params": {"values": {"stairs": {
+            "max_slope": .5, "min_tread_width": .18, "max_tread_width": .30,
+        }}}}
     if go1:
         value = {} if args.phase == "plane" else {"max_slope": .3}
         task.setdefault("randomization_manager_config", {}).setdefault("terms", {})["terrain"] = {
@@ -313,6 +372,8 @@ def main():
     try:
         env = runner.environment
         obs = env.reset()
+        if args.stairs:
+            record.update(verify_stair_surfaces(env, isaac))
         if args.phase == "resume":
             state = env.simulator.get_state()
             expected = torch.load(output / "reset_scan.pt", map_location=device, weights_only=True)
@@ -327,8 +388,11 @@ def main():
         if args.phase == "timing_sync":
             record.update(verify_synchronous_timing(env, obs))
         action = obs.new_zeros((4, env.action_dim))
-        for _ in range(4):
-            env.step(action)
+        for warmup_step in range(4):
+            _, _, reward, terminated, truncated, _ = env.step(action)
+            if args.stairs and args.phase != "geometry" and warmup_step == 0:
+                assert torch.isfinite(reward).all()
+                assert not (terminated | truncated).any(), "Stair spawn ended on the first control step"
             if isaac:
                 free, total = torch.cuda.mem_get_info(device)
                 record["sampled_device_used_bytes"] = max(record.get("sampled_device_used_bytes", 0), total - free)

@@ -28,10 +28,12 @@ class TerrainCatalog(Protocol):
 @dataclass(frozen=True)
 class TerrainGeometry:
     """Collision grid dimensions and an optional source of prebuildable patches."""
+
     patch_size: tuple[float, float]
     grid_shape: tuple[int, int]  # rows (y), columns (x)
     height_bound: float
     catalog: TerrainCatalog | None = None
+    platform_capacity: int | None = None
 
     def __post_init__(self):
         if (
@@ -43,6 +45,26 @@ class TerrainGeometry:
             or self.height_bound <= 0
         ):
             raise ValueError("Invalid terrain collision geometry dimensions or bounds.")
+        if self.platform_capacity is not None and (
+            type(self.platform_capacity) is not int
+            or self.platform_capacity <= 0
+        ):
+            raise ValueError("Terrain platform capacity must be a positive integer.")
+
+
+    def validate_platforms(
+        self,
+        platforms: tuple[tuple[float, float, float], ...],
+    ) -> None:
+        if not platforms:
+            return
+        if self.platform_capacity is None or len(platforms) > self.platform_capacity:
+            raise ValueError("Platform count exceeds collision capacity.")
+        prev_x, prev_y = (length / 2 for length in self.patch_size)
+        for hx, hy, top in platforms:
+            if not (0 < hx < prev_x and 0 < hy < prev_y and abs(top) <= self.height_bound):
+                raise ValueError("Invalid nested terrain platform.")
+            prev_x, prev_y = hx, hy
 
 
 @dataclass(frozen=True)
@@ -62,14 +84,17 @@ class TerrainSpawnGeometry:
 class TerrainPatch:
     """Local metre coordinates, centred at zero; rows=y, columns=x.
 
-    Backends must use the supplied vertices, split each cell on its lower-left
-    to upper-right diagonal, and query those same triangles. No extrapolation
-    outside the patch is defined. Sampling and spawn rules belong to the task.
+    Grid patches split each cell on its lower-left to upper-right diagonal.
+    Extra platforms replace that surface with a level outer ring and nested
+    rectangular treads. Height queries follow the active collision surface.
+    Sampling and spawn rules belong to the task.
     """
 
     x: tuple[float, ...]
     y: tuple[float, ...]
     heights: tuple[tuple[float, ...], ...]
+    # Local half-width, half-length and top elevation, from outermost to innermost.
+    extra_platform: tuple[tuple[float, float, float], ...] = ()
 
 
 class TerrainBackend(Protocol):

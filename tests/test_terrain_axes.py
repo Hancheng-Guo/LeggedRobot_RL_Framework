@@ -55,7 +55,7 @@ def test_category_curriculum_without_difficulty_uses_fixed_one(runtime_context):
     assert term.difficulty.config.type == "Fixed"
     assert not term.difficulty._curriculum_samplers
     snapshot = term.checkpoint_state_dict()
-    assert snapshot["version"] == 4
+    assert snapshot["version"] == 5
     assert snapshot["allocations"]["version"] == 8
 
 

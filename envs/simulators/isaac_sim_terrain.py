@@ -6,6 +6,7 @@ import numpy as np
 from collections.abc import Sequence
 from itertools import product
 from typing import Any
+from numpy.typing import NDArray
 
 from .terrain import (
     TerrainCatalog, TerrainGeometry, TerrainPatch, TerrainRegionKey, TerrainSpawnGeometry,
@@ -62,6 +63,12 @@ class IsaacSimTerrain:
         self._patches, origins = self._populate_grid(
             grid, catalog, seed, keys, region_cols, (dx, dy)
         )
+
+        extra_triangles = sum(16 * len(tops) + 2 for _, _, tops in self._platform_tiles)
+        border_cells = 2 if self.border_width else 0
+        if 2 * (x_cells + border_cells) * (y_cells + border_cells) + extra_triangles > self.max_triangles:
+            raise ValueError("Terrain platforms exceed the Isaac triangle budget.")
+
         self._world_grid = torch.as_tensor(grid, device=device)
         self.origins = self._half_size.new_tensor(origins)
         self.region_ids = torch.zeros(num_envs, dtype=torch.long, device=device)
@@ -120,6 +127,9 @@ class IsaacSimTerrain:
         x_cells, y_cells = grid.shape[1] - 1, grid.shape[0] - 1
         local_x = np.linspace(-size_x / 2, size_x / 2, cols)
         local_y = np.linspace(-size_y / 2, size_y / 2, rows)
+        self._platform_tiles = []
+        self._platform_cells: np.ndarray | None = None
+        platforms_by_tile: dict[tuple[int, int], tuple[tuple[float, float, float], ...]] = {}
         origins = []
         patches = {}
         for index, key in enumerate(keys):
@@ -132,13 +142,29 @@ class IsaacSimTerrain:
                 y = y_start + tile_y * (rows - 1)
                 for tile_x in range(tiles_x):
                     x = x_start + tile_x * (cols - 1)
-                    grid[y:y + rows, x:x + cols] = heights
+                    # Platform geometry replaces the entire tile, including its flat outer ring.
+                    grid[y:y + rows, x:x + cols] = 0. if patch.extra_platform else heights
+                    if patch.extra_platform:
+                        cx = (x - x_cells / 2) * dx + size_x / 2
+                        cy = (y - y_cells / 2) * dy + size_y / 2
+                        self._platform_tiles.append((cx, cy, patch.extra_platform))
+                        if self._platform_cells is None:
+                            self._platform_cells = np.zeros((y_cells, x_cells), dtype=bool)
+                        self._platform_cells[y:y + rows - 1, x:x + cols - 1] = True
+                        platforms_by_tile[y // (rows - 1), x // (cols - 1)] = patch.extra_platform
             patches[key] = patch
             origins.append((
                 -x_cells * dx / 2 + (x_start + (tiles_x // 2 + .5) * (cols - 1)) * dx,
                 -y_cells * dy / 2 + (y_start + (tiles_y // 2 + .5) * (rows - 1)) * dy,
                 0.,
             ))
+        self._tile_platforms: torch.Tensor | None = None
+        if platforms_by_tile:
+            max_platforms = max(map(len, platforms_by_tile.values()))
+            tile_platforms = np.zeros((y_cells // (rows - 1), x_cells // (cols - 1), max_platforms, 3))
+            for (row, col), platforms in platforms_by_tile.items():
+                tile_platforms[row, col, :len(platforms)] = platforms
+            self._tile_platforms = torch.as_tensor(tile_platforms, device=self._half_size.device)
         return patches, origins
 
 
@@ -149,6 +175,7 @@ class IsaacSimTerrain:
         y: np.ndarray,
     ) -> np.ndarray:
 
+        self.geometry.validate_platforms(patch.extra_platform)
         heights = np.asarray(patch.heights, dtype=np.float64)
         if (
             heights.shape != self.geometry.grid_shape
@@ -190,7 +217,60 @@ class IsaacSimTerrain:
         c = nodes[1:, 1:].ravel()
         d = nodes[1:, :-1].ravel()
         faces = np.column_stack((a, b, c, a, c, d)).ravel()
-        return vertices, faces
+        if not self._platform_tiles:
+            return vertices, faces
+
+        assert self._platform_cells is not None
+        replaced = np.pad(self._platform_cells, 1) if self.border_width else self._platform_cells
+        surfaces = [vertices]
+        triangles = [faces.reshape(-1, 6)[~replaced.ravel()].ravel()]
+        offset = len(vertices)
+        for cx, cy, platforms in self._platform_tiles:
+            previous_top = 0.
+            size_x, size_y = self.geometry.patch_size
+            tiers = [(size_x / 2, size_y / 2, 0.), *platforms]
+            for i, (hx, hy, top) in enumerate(tiers):
+                inner = tiers[i + 1][:2] if i + 1 < len(tiers) else None
+                points, indices = self._platform_tier(cx, cy, (hx, hy), inner, previous_top, top)
+                surfaces.append(points)
+                triangles.append(indices + offset)
+                offset += len(points)
+                previous_top = top
+        return np.concatenate(surfaces), np.concatenate(triangles)
+
+
+    @staticmethod
+    def _platform_tier(
+        cx: float,
+        cy: float,
+        half: tuple[float, float],
+        inner: tuple[float, float] | None,
+        bottom: float,
+        top: float,
+    ) -> tuple[NDArray[np.float32], NDArray[np.int32]]:
+        """Four outward-facing risers and the exposed part of the tread above."""
+
+        def corners(
+            size: tuple[float, float],
+            z: float,
+        ) -> list[tuple[float, float, float]]:
+            hx, hy = size
+            return [(cx - hx, cy - hy, z), (cx + hx, cy - hy, z),
+                    (cx + hx, cy + hy, z), (cx - hx, cy + hy, z)]
+
+        points = corners(half, bottom) + corners(half, top)
+        indices = []
+        if inner is not None:
+            points.extend(corners(inner, top))
+        for a in range(4):
+            b = (a + 1) % 4
+            if bottom != top:
+                indices.extend((a, b, b + 4, a, b + 4, a + 4))
+            if inner is not None:
+                indices.extend((4 + a, 4 + b, 8 + b, 4 + a, 8 + b, 8 + a))
+        if inner is None:
+            indices.extend((4, 5, 6, 4, 6, 7))
+        return np.asarray(points, dtype=np.float32), np.asarray(indices, dtype=np.int32)
 
 
     def build(
@@ -277,6 +357,22 @@ class IsaacSimTerrain:
             a + u * (b - a) + v * (c - b),
             a + u * (c - d) + v * (d - a)
         )
+        if self._tile_platforms is not None:
+            size = self._half_size * 2
+            tile = ((xy - self._map_lower) / size).nan_to_num().floor().long()
+            centre = self._map_lower + (tile.to(size) + .5) * size
+            tile_x = tile[..., 0].clamp(0, self._tile_platforms.shape[1] - 1)
+            tile_y = tile[..., 1].clamp(0, self._tile_platforms.shape[0] - 1)
+            platforms = self._tile_platforms[tile_y, tile_x]
+            previous = torch.zeros_like(elevation)
+            for tier in platforms.unbind(dim=-2):
+                half, top = tier[..., :2], tier[..., 2]
+                lower, upper = (centre - half).float(), (centre + half).float()
+                interior = ((xy > lower) & (xy < upper)).all(dim=-1)
+                closed = ((xy >= lower) & (xy <= upper)).all(dim=-1)
+                tread = (half[..., 0] > 0) & (interior | (closed & (top >= previous)))
+                elevation = torch.where(tread, top, elevation)
+                previous = top
         return torch.where(covered, torch.where(inside, elevation, 0.), torch.nan).to(xy)
 
 

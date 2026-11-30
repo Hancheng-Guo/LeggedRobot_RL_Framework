@@ -82,6 +82,7 @@ class MujocoRayQuery:
             model = self.models[env_id]
             if self.query_model is not None:
                 self.query_model.hfield_data[:] = model.hfield_data
+                self.query_model.geom_size[self.floor_ids] = model.geom_size[self.floor_ids]
                 model = self.query_model
             for origin, rays, result, ground in zip(
                 starts[row], vectors[row], distances[row], ground_hits[row],

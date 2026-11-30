@@ -5,7 +5,7 @@ import ast
 from pathlib import Path
 import random
 from copy import deepcopy
-from dataclasses import asdict, fields
+from dataclasses import asdict, fields, replace
 
 from envs.simulators.terrain import TerrainGeometry
 from envs.tasks.managers.randomization.terms.terrain import (
@@ -321,3 +321,84 @@ def test_allocation_public_reset_rejects_invalid_ids_atomically(ids):
     with pytest.raises(ValueError, match="environment IDs"):
         allocation.reset(ids)
     assert allocation.state_dict() == before
+
+
+def test_shared_map_stair_edges_zero_difficulty_and_mixed_tiles():
+    from envs.simulators.isaac_sim_terrain import IsaacSimTerrain
+    from envs.tasks.managers.randomization.terms.terrain import TerrainRandomizationTerm
+
+    config = TerrainConfig.from_mapping({
+        "category": {"type": "Weighted", "params": {"values": {
+            "plane": {}, "stairs": {"max_slope": .5, "min_tread_width": .25, "max_tread_width": .25, "num_steps": 2},
+        }}},
+        "difficulty": {"type": "Uniform", "params": {"values": [0., 1.]}},
+    })
+    geometry = TerrainRandomizationTerm.geometry_from_config(config)
+    assert geometry is not None
+    assert geometry.platform_capacity == 2
+    catalog = geometry.catalog
+    assert catalog is not None
+
+    class CatalogWithCoveredGrid:
+        conditions = catalog.conditions
+
+        def patch(self, runtime_seed, key):
+            patch = catalog.patch(runtime_seed, key)
+            if not patch.extra_platform:
+                return patch
+            rows = tuple(
+                tuple(.1 if 0 < i < len(patch.x) - 1 and 0 < j < len(patch.y) - 1 else 0.
+                      for i in range(len(patch.x)))
+                for j in range(len(patch.y))
+            )
+            return replace(patch, heights=rows)
+
+    geometry = replace(geometry, platform_capacity=5, catalog=CatalogWithCoveredGrid())
+    terrain = IsaacSimTerrain(geometry, 2, 17, (1, (1, 1), 1.), torch.device("cpu"))
+    assert terrain._tile_platforms is not None and terrain._tile_platforms.shape[-2] == 2
+    keys = [("stairs", 1., 0), ("stairs", 0., 0), ("plane", 1., 0)]
+    offsets = torch.tensor([[0., 0.], [.5, 0.], [.501, 0.], [.75, 0.], [.751, 0.]])
+    for key in keys:
+        terrain.select(torch.tensor([0]), [key])
+        lower, upper = terrain.bounds(torch.tensor([0]))
+        xy = (lower + upper) / 2 + offsets
+        tiers = terrain.get_patch(key).extra_platform
+        h = tiers[0][2] if tiers else 0.
+        expected = [2*h, max(2*h, h), h, max(h, 0.), 0.]
+        torch.testing.assert_close(terrain.heights(xy), xy.new_tensor(expected))
+
+
+@pytest.mark.parametrize("count", [None, 2])
+def test_stair_sampling_matches_signed_run_and_fits_border(count):
+    params = {"max_slope": .7, "min_tread_width": .18, "max_tread_width": .32}
+    if count is not None:
+        params["num_steps"] = count
+    cfg = TerrainConfig.from_mapping({"category": {"type": "Fixed", "params": {"values": {"stairs": params}}}})
+    assert TerrainConfig.from_mapping(cfg.to_mapping()) == cfg
+    widths, signs = set(), set()
+    run = (cfg.patch_size[0] - cfg.spawn_size[0]) / 2 - cfg.resolution
+    for seed in range(32):
+        def patch(difficulty):
+            return generate_terrain_patch(cfg, seed, 0, "stairs", difficulty).geometry
+        tiers = patch(1.).extra_platform
+        width = tiers[-1][0] - cfg.spawn_size[0] / 2
+        assert .18 <= width <= .32
+        assert len(tiers) == (int(run / width) if count is None else count)
+        assert abs(tiers[0][2]) <= width * .7
+        widths.add(width)
+        signs.add(tiers[0][2] > 0)
+        assert tiers == patch(1.).extra_platform
+        for (hx, hy, z), half in zip(tiers, patch(.5).extra_platform, strict=True):
+            assert half == pytest.approx((hx, hy, z / 2))
+        assert patch(0.).extra_platform == ()
+    assert len(widths) == 32 and signs == {False, True}
+
+
+@pytest.mark.parametrize("params", [
+    {"min_tread_width": 0.}, {"max_tread_width": .1}, {"max_slope": float("nan")},
+    {"num_steps": 0}, {"num_steps": True}, {"num_steps": 10}, {"max_tread_width": 2.},
+])
+def test_stair_sampling_rejects_invalid_dimensions(params):
+    fields = {"max_slope": .5, "min_tread_width": .2, "max_tread_width": .3, **params}
+    with pytest.raises(ValueError):
+        TerrainConfig.from_mapping({"category": {"type": "Fixed", "params": {"values": {"stairs": fields}}}})

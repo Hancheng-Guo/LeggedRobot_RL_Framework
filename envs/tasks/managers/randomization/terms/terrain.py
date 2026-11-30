@@ -17,7 +17,7 @@ from .base import BaseRandomizationTerm, RandomizationBackend
 from .registry import register_randomization
 from .terrain_category import (
     TerrainCategoryConfig, TerrainCategoryTerm, PlaneTerrainConfig,
-    SlopeTerrainConfig, RoughTerrainConfig, finite_number,
+    SlopeTerrainConfig, RoughTerrainConfig, StairsTerrainConfig, finite_number,
 )
 from .terrain_difficulty import (
     TerrainDifficultyConfig, TerrainDifficultyTerm, difficulty_value
@@ -66,9 +66,7 @@ class TerrainConfig:
     """Shared terrain parameters; lengths are metres and slopes are rise/run.
 
     Each type owns its weight and specific parameters. A
-    fixed seed overrides the runtime seed; None uses the runtime seed. MuJoCo
-    builds these grids as heightfields. Isaac Sim still rejects
-    non-plane configurations until its geometry implementation is added.
+    fixed seed overrides the runtime seed; None uses the runtime seed. The backends consume the same local geometry.
     """
 
     category: TerrainCategoryConfig = field(default_factory=TerrainCategoryConfig)
@@ -167,6 +165,11 @@ class TerrainConfig:
         if any(size <= 0 or size + 2 * spawn_margin >= length
                for size, length in zip(spawn_size, patch_size)):
             raise ValueError("terrain.spawn_size must fit inside the spawn margin.")
+        stairs = category.values.get("stairs")
+        if isinstance(stairs, StairsTerrainConfig):
+            stairs.step_count(
+                stairs.max_tread_width, (spawn_size[0], spawn_size[1]), patch_size, resolution
+            )
         return cls(
             category=category,
             difficulty=difficulty,
@@ -191,7 +194,10 @@ def _uniform(
     label: str,
 ) -> float:
     """Versioned, stateless 53-bit uniform; never consumes a training RNG."""
-    digest = hashlib.blake2b(f"terrain-v1:{seed}:{label}".encode("ascii"), digest_size=8).digest()
+    digest = hashlib.blake2b(
+        f"terrain-v1:{seed}:{label}".encode("ascii"),
+        digest_size=8
+    ).digest()
     return (int.from_bytes(digest, "little") >> 11) / (1 << 53)
 
 
@@ -240,7 +246,6 @@ def generate_terrain_patch(
                 )
                 row.append(slope * run)
             rows.append(tuple(row))
-
     elif isinstance(type_config, RoughTerrainConfig):
         for j, py in enumerate(y):
             row = []
@@ -254,19 +259,41 @@ def generate_terrain_patch(
                     )
                 row.append(height)
             rows.append(tuple(row))
-
-    elif isinstance(type_config, PlaneTerrainConfig):
+    elif isinstance(type_config, (PlaneTerrainConfig, StairsTerrainConfig)):
         rows = [tuple(0.0 for _ in x) for _ in y]
-
     else:
-        raise TypeError(f"Unsupported terrain configuration type: {type(type_config).__name__}.")
+        raise TypeError(
+            f"Unsupported terrain configuration type: {type(type_config).__name__}."
+        )
+
+    extra_platform = ()
+    if isinstance(type_config, StairsTerrainConfig) and difficulty > 0:
+        width = (
+            type_config.min_tread_width
+            + _uniform(seed, "stairs:width") * (
+                type_config.max_tread_width - type_config.min_tread_width
+            )
+        )
+        slope = (2 * _uniform(seed, "stairs:slope") - 1) * type_config.max_slope * difficulty
+        count = type_config.step_count(
+            width, config.spawn_size, config.patch_size, config.resolution
+        )
+        if slope:
+            extra_platform = tuple(
+                (
+                    config.spawn_size[0] / 2 + (count - i) * width,
+                    config.spawn_size[1] / 2 + (count - i) * width,
+                    -(i + 1) * width * slope,
+                )
+                for i in range(count)
+            )
 
     return TerrainAssignment(
         patch_id=patch_id,
         seed=seed,
         terrain_type=terrain_type,
         difficulty=difficulty,
-        geometry=TerrainPatch(x, y, tuple(rows)),
+        geometry=TerrainPatch(x, y, tuple(rows), extra_platform=extra_platform),
         spawn_size=config.spawn_size,
     )
 
@@ -621,12 +648,18 @@ class TerrainRandomizationTerm(BaseRandomizationTerm):
         """Declare collision buffers without constructing allocation state."""
         if config.is_plane:
             return None
+        platform_capacity = None
         height_bound = 0.0
         for params in config.category.values.values():
             if isinstance(params, RoughTerrainConfig):
                 height_bound = max(height_bound, params.max_height)
             elif isinstance(params, SlopeTerrainConfig):
                 height_bound = max(height_bound, params.max_slope * config.patch_size[0] / 2)
+            elif isinstance(params, StairsTerrainConfig):
+                layout = (config.spawn_size, config.patch_size, config.resolution)
+                platform_capacity = params.step_count(params.min_tread_width, *layout)
+                run = min((p - s) / 2 for p, s in zip(config.patch_size, config.spawn_size))
+                height_bound = max(height_bound, params.max_slope * run)
         return TerrainGeometry(
             config.patch_size,
             (
@@ -635,6 +668,7 @@ class TerrainRandomizationTerm(BaseRandomizationTerm):
             ),
             height_bound,
             catalog=_TerrainCatalog(config),
+            platform_capacity=platform_capacity,
         )
 
 
@@ -744,7 +778,7 @@ class TerrainRandomizationTerm(BaseRandomizationTerm):
             raise RuntimeError("Cannot checkpoint an unfinished terrain reset.")
         return {
             "type": type(self).__name__,
-            "version": 4,
+            "version": 5,
             "config": self.config.to_mapping(),
             "axes": {
                 "category": self.category.checkpoint_state_dict(),
@@ -768,7 +802,7 @@ class TerrainRandomizationTerm(BaseRandomizationTerm):
                 "Randomization checkpoint term type does not match configuration."
             )
         if (
-            state.get("version") != 4
+            state.get("version") != 5
             or state.get("num_envs") != self.num_envs
             or state.get("seed") != self.config.effective_seed(self.context.seed)
             or state.get("terrain_layout") != self._terrain_layout

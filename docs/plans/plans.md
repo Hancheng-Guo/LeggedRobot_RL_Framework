@@ -119,13 +119,13 @@
         <td colspan="3">
             <a href="policy_architecture_development_plan_zh.md"><b>策略架构开发</b></a>
         </td>
-        <td><b>初版待审核（已完成 0/7）</b></td>
+        <td><b>已完成 1/7</b></td>
     </tr>
     <tr>
         <td>1</td>
         <td>准备阶段</td>
         <td>建立现有策略接口的兼容性基线，核对观测字段、网络输出与检查点恢复</td>
-        <td>待实施</td>
+        <td>已完成</td>
     </tr>
     <tr>
         <td>2</td>

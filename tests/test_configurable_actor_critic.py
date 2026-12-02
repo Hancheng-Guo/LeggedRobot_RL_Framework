@@ -239,6 +239,9 @@ def test_named_modules_can_inherit_parameters_between_stages(
     with torch.no_grad():
         _linear(policy.actor, "encoder").weight.fill_(1.25)
         _linear(policy.critic, "encoder").weight.fill_(2.5)
+        obs = torch.tensor([[1.0, -1.0, 0.5], [0.0, 2.0, 1.0]])
+        _, expected_actor = policy.actor.forward_with_outputs(obs, "encoder")
+        _, expected_critic = policy.critic.forward_with_outputs(obs, "encoder")
 
     inherited_actor = [dict(module) for module in actor]
     inherited_critic = [dict(module) for module in critic]
@@ -258,6 +261,11 @@ def test_named_modules_can_inherit_parameters_between_stages(
         _linear(policy.critic, "encoder").weight,
         torch.full_like(_linear(policy.critic, "encoder").weight, 2.5),
     )
+    with torch.no_grad():
+        _, actual_actor = policy.actor.forward_with_outputs(obs, "encoder")
+        _, actual_critic = policy.critic.forward_with_outputs(obs, "encoder")
+    torch.testing.assert_close(actual_actor, expected_actor)
+    torch.testing.assert_close(actual_critic, expected_critic)
 
 
 def test_inherited_module_rejects_shape_changes(
@@ -326,6 +334,7 @@ def test_stage_can_reuse_named_composite_as_a_module_type(
 
 def test_composite_module_can_be_restored_from_artifact(
     runtime_context: RuntimeContext,
+    tmp_path: Path,
 ) -> None:
     first = ConfigurableActorCritic(context=runtime_context)
     first.config_update(
@@ -347,7 +356,10 @@ def test_composite_module_can_be_restored_from_artifact(
     assert isinstance(gru_weight, torch.Tensor)
     with torch.no_grad():
         gru_weight.fill_(0.75)
-    artifacts = first.export_module_artifacts()
+    first.save_module_artifacts(tmp_path)
+    artifacts = {
+        "actor.custom1": torch.load(tmp_path / "actor" / "custom1.pt", weights_only=True),
+    }
 
     restored = ConfigurableActorCritic(context=runtime_context)
     restored.config_update(
@@ -372,6 +384,9 @@ def test_composite_module_can_be_restored_from_artifact(
         restored_weight,
         torch.full_like(restored_weight, 0.75),
     )
+    obs = torch.tensor([[1.0, -1.0, 0.5], [0.0, 2.0, 1.0]])
+    with torch.no_grad():
+        torch.testing.assert_close(restored.actor_forward(obs), first.actor_forward(obs))
 
 
 @pytest.mark.parametrize(
@@ -692,7 +707,10 @@ def test_non_trainable_module_keeps_input_gradients(
         critic=CRITIC_CONFIG,
         distribution={"type": "diagonal_gaussian"},
     )
-    obs = torch.randn(4, 3, requires_grad=True)
+    with torch.no_grad():
+        _linear(policy.actor, "encoder").weight.fill_(0.5)
+        _linear(policy.actor, "head").weight.fill_(0.25)
+    obs = torch.ones(4, 3, requires_grad=True)
 
     policy.actor_forward(obs).sum().backward()
 
@@ -708,7 +726,7 @@ def test_non_trainable_module_keeps_input_gradients(
         parameter.grad is not None
         for parameter in policy.actor.get_submodule("head").parameters()
     )
-    assert obs.grad is not None
+    torch.testing.assert_close(obs.grad, torch.ones_like(obs))
 
 
 def test_inherited_module_can_be_frozen(

@@ -40,3 +40,4 @@ class ModelContext:
     # fatal_body_ids: torch.Tensor
 
     state_term_output_shapes: dict[str, dict[str, tuple[int, ...]]] = field(default_factory=dict)
+    state_term_output_metadata: dict[str, dict[str, object]] = field(default_factory=dict)

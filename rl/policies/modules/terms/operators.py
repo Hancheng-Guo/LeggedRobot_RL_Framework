@@ -1,7 +1,11 @@
 import torch
 from collections.abc import Sequence
+from typing import Any
+
+from .registry import register_module
 
 
+@register_module("add")
 class Add(torch.nn.Module):
     """Element-wise sum of equally-sized concatenated inputs."""
 
@@ -34,6 +38,18 @@ class Add(torch.nn.Module):
         self.input_features = dimensions
         self.in_features = sum(dimensions)
         self.out_features = dimensions[0]
+
+    @classmethod
+    def build_from_inputs(
+        cls, params: dict[str, Any], input_dimensions: tuple[int, ...],
+    ) -> tuple["Add", dict[str, Any]]:
+        configured = tuple(params.get("input_features", input_dimensions))
+        if configured != input_dimensions:
+            raise ValueError(
+                "Add 'input_features' must match its configured inputs: "
+                f"{configured} != {input_dimensions}."
+            )
+        return cls(**(params | {"input_features": input_dimensions})), {}
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         if input.ndim == 0 or input.shape[-1] != self.in_features:

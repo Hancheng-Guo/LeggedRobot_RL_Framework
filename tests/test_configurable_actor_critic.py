@@ -6,10 +6,8 @@ from typing import Any
 
 from rl.algorithms.ppo import PPO
 from rl.policies.configurable_actor_critic import ConfigurableActorCritic
-from rl.policies.modules.network import ConfigurableNetwork
-from rl.policies.modules.operators import Add
-from rl.policies.modules import build_module
-from rl.policies.modules.recurrent import StatefulGRU
+from rl.policies.modules import ConfigurableNetwork
+from rl.policies.modules.terms import Add, StatefulGRU, build_module
 from rl.policies import POLICY_TYPE_MAP
 from rl.utils import RolloutStorage
 from utils import Component, ComponentInfo, RuntimeContext
@@ -1109,6 +1107,95 @@ def test_module_factory_accepts_nested_params() -> None:
     assert isinstance(module, torch.nn.Linear)
     assert module.in_features == 3
     assert module.out_features == 2
+
+
+def test_network_uses_registered_input_builder(monkeypatch) -> None:
+    from rl.policies.modules.terms import registry
+
+    monkeypatch.setattr(registry, "MODULE_TYPE_MAP", dict(registry.MODULE_TYPE_MAP))
+    monkeypatch.setattr(registry, "_MODULE_BUILDERS", dict(registry._MODULE_BUILDERS))
+    received_widths = []
+
+    def build_projection(params, input_dimensions):
+        received_widths.append(input_dimensions)
+        inferred = {"in_features": sum(input_dimensions)}
+        return torch.nn.Linear(**(params | inferred)), inferred
+
+    registry.register_module("test_projection", build_from_inputs=build_projection)(torch.nn.Linear)
+    network = ConfigurableNetwork(
+        modules=[{
+            "name": "projection", "type": "test_projection",
+            "inputs": ["obs.left", "obs.right"], "out_features": 2,
+        }],
+        variables={"obs_dim": 5},
+        input_slices={"left": slice(0, 2), "right": slice(2, 5)},
+    )
+    assert received_widths == [(2, 3)]
+    assert network(torch.zeros(2, 5)).shape == (2, 2)
+    assert network.export_module_artifacts()["projection"]["config"]["in_features"] == 5
+
+
+def test_network_replays_registered_stateful_module(monkeypatch) -> None:
+    from rl.policies.modules.terms import registry
+
+    monkeypatch.setattr(registry, "MODULE_TYPE_MAP", dict(registry.MODULE_TYPE_MAP))
+
+    @registry.register_module("test_accumulator")
+    class Accumulator(torch.nn.Module):
+        in_features = 2
+        out_features = 2
+
+        def __init__(self):
+            super().__init__()
+            self.state = None
+
+        def forward_step(self, inputs):
+            current = self.get_state(inputs.shape[0], inputs.device, inputs.dtype)
+            output, state = self.forward_with_state(inputs, current)
+            self.state = state.detach()
+            return output
+
+        def forward_with_state(self, inputs, state):
+            next_state = inputs + state
+            return next_state, next_state
+
+        def get_state(self, batch_size=None, device=None, dtype=None):
+            if self.state is None:
+                self.state = torch.zeros(batch_size, 2, device=device, dtype=dtype)
+            return self.state.clone()
+
+        def reset_state(self, env_ids=None):
+            if env_ids is None:
+                self.state = None
+            elif self.state is not None:
+                state = self.state.clone()
+                state[env_ids] = 0
+                self.state = state
+
+    modules = [{
+        "name": "block", "type": "sequential",
+        "modules": [{"name": "memory", "type": "test_accumulator"}],
+    }]
+    with pytest.raises(ValueError, match="expects 2 input features"):
+        ConfigurableNetwork(modules, variables={"obs_dim": 1})
+    network = ConfigurableNetwork(modules, variables={"obs_dim": 2})
+    assert network.is_recurrent
+    assert network.output_features == 2
+    assert network.get_recurrent_state_names() == ["block.memory"]
+
+    obs = torch.arange(1.0, 9.0).reshape(2, 2, 2)
+    initial = network.get_recurrent_state(2, obs.device, obs.dtype)
+    first = network(obs[0])
+    network.reset_recurrent_state(torch.tensor([0]))
+    second = network(obs[1])
+    torch.testing.assert_close(second, torch.tensor([[5.0, 6.0], [10.0, 12.0]]))
+    online_state = network.get_recurrent_state()
+    replay, state = network.forward_sequence(
+        obs, initial, torch.tensor([[False, False], [True, False]]),
+    )
+    torch.testing.assert_close(replay, torch.stack((first, second)))
+    torch.testing.assert_close(state, online_state)
+    torch.testing.assert_close(network.get_recurrent_state(), online_state)
 
 
 def test_ppo_builds_policy_before_optimizer(

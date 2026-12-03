@@ -1,8 +1,8 @@
 # 策略架构开发计划
 
-> 更新时间：2026-12-02（Asia/Shanghai）
+> 更新时间：2026-12-03（Asia/Shanghai）
 >
-> 当前进度：准备阶段的兼容性基线已验收，下一项为蜂窝扫描六邻域卷积。
+> 当前进度：前置扩展 A（兼容性基线）和 B（六邻域卷积）已验收，下一项为前置扩展 C（策略网络拓扑可视化）。
 
 本计划完善项目的策略架构，使 policy 能通过配置组合更丰富的网络结构，并接入监督预训练、教师标注、PPO 微调等训练模式。开发以 `rl/policies` 为主，交付可复用的网络模块、观测与状态接口、模块迁移能力、示例配置和架构验收用例。算法、采样存储和 runner 优先沿用现有接口，按训练模式补齐所需数据与反馈。
 
@@ -12,13 +12,14 @@
 
 | 实施顺序 | 阶段或扩展 | 内容 | 状态 |
 |---|---|---|---|
-| 1 | 准备阶段 | 建立现有策略接口的兼容性基线，核对观测字段、网络输出与检查点恢复 | 已完成 |
-| 2 | 前置扩展 | 支持蜂窝扫描的逐足六邻域卷积、有效位处理和地形特征导出 | 待实施 |
-| 3 | 阶段 1 | 支持技能条件输入、编码器和 Motor 组合及工件导出 | 待实施 |
-| 4 | 阶段 2 | 支持冻结技能模块、残差动作和时序辅助输出 | 待实施 |
-| 5 | 阶段 3 | 支持执行者与标注者切换、序列标签对齐及学生独立推理 | 待实施 |
-| 6 | 阶段 4 | 支持基于转移的隐变量更新、分布输出与并行状态隔离 | 待实施 |
-| 7 | 阶段 5 | 核对探测动作、执行反馈与信息指标所需扩展点 | 待细化 |
+| 1 | 前置扩展 A | 建立现有策略接口的兼容性基线，核对观测字段、网络输出与检查点恢复 | 已完成 |
+| 2 | 前置扩展 B | 支持蜂窝扫描的逐足六邻域卷积、有效位处理和地形特征导出 | 已完成 |
+| 3 | 前置扩展 C | 从策略 YAML 生成 Actor 和 Critic 的网络拓扑图 | 待实施 |
+| 4 | 阶段 1 | 支持技能条件输入、编码器和 Motor 组合及工件导出 | 待实施 |
+| 5 | 阶段 2 | 支持冻结技能模块、残差动作和时序辅助输出 | 待实施 |
+| 6 | 阶段 3 | 支持执行者与标注者切换、序列标签对齐及学生独立推理 | 待实施 |
+| 7 | 阶段 4 | 支持基于转移的隐变量更新、分布输出与并行状态隔离 | 待实施 |
+| 8 | 阶段 5 | 核对探测动作、执行反馈与信息指标所需扩展点 | 待细化 |
 
 ## 一、目标与现状
 
@@ -39,7 +40,7 @@
 3. **算法与采样**。策略计算可微输出，算法负责选择执行者、教师标注、损失权重、优化器与日志。纯监督训练可通过算法注册入口接入，复用 runner 已有 act、process_transition、compute_returns、update 生命周期；监督模式可跳过回报计算。PPO 仅增设默认关闭的辅助损失入口。storage 按需传递标签、掩码和转移字段，平坦与序列小批次对所有字段采用相同索引。优先复用现有阶段配置与回调；阶段名、教师调用和损失公式均无需写入 runner。
 4. **工件与恢复**。沿用 configurable_actor_critic.py 的模块工件机制。跨阶段导入时校验输入字段顺序、编码维度、动作坐标和归一化约定；形状相同也可能语义不兼容。训练恢复保存当前阶段、角色工件、优化器和必要的采集状态。冻结教师采用 eval 和无梯度标注；冻结的 Motor 仍允许梯度经过其输入回传给技能选择器。部署只导出执行链。
 
-## 三、准备阶段：建立兼容性基线
+## 三、前置扩展 A：建立兼容性基线
 
 ### 阶段目标
 
@@ -81,7 +82,7 @@
 python -m pytest -q tests/test_policy_compatibility_baseline.py tests/test_configurable_actor_critic.py tests/test_storage.py tests/test_on_policy_runner.py tests/test_stage_workflow.py tests/test_observation_manager.py tests/test_foot_terrain_scan.py
 ```
 
-## 四、前置扩展：蜂窝扫描六邻域卷积
+## 四、前置扩展 B：蜂窝扫描六邻域卷积
 
 ### 阶段目标
 
@@ -89,16 +90,100 @@ python -m pytest -q tests/test_policy_compatibility_baseline.py tests/test_confi
 
 ### 具体实施方案
 
-1. **复用扫描布局。** 将 [FootTerrainScan](../../envs/simulators/state/terms/foot_terrain_scan.py) 中的轴坐标枚举提取为扫描器和编码器共用的纯函数，维持按 `(层号, r, q)` 排定的采样顺序。采用 [ANYmal C 扫描验收配置](../../tests/manual/configs/foot_terrain_scan/anymal_c.yaml)，按 RF、LF、RH、LH 的足序使用 4 层、0.12 m 点距和每足 61 点。按参考平面的轴坐标生成 `[P,7]` 邻接表，其中 `P` 是每足点数。槽位顺序固定为中心 `(0,0)`，再依次取 `(1,0)`、`(0,1)`、`(-1,1)`、`(-1,0)`、`(0,-1)`、`(1,-1)`。边界缺失的邻居指向附加的零值槽，索引表注册为非持久 buffer，由构造配置重建并随模块迁移设备。
-2. **实现逐足卷积。** 读取 `foot_terrain_scan_heights` 与 `foot_terrain_scan_valid`，将各自的 `[...,F×P]` 切片恢复为 `[...,F,P]`，其中 `F` 是足数。用 `torch.where` 清除无效高度，再将高度与有效位作为两个通道。批量按邻接表取出七个槽位，用共享的 `Linear(14,16)` 计算局部特征。各方向拥有独立权重，同一组权重用于所有足和采样点。激活后清零无效中心的特征，按原点序展平每足特征，用共享的 `Linear(P×16,32)` 投影。投影后清零全无效足的输出，避免偏置产生缺测特征。按原足序拼接，ANYmal C 四足各输出 32 维，拼接结果为 `[...,128]`。
-3. **接入策略配置与工件。** 在 `rl/policies/modules` 实现 `HexTerrainEncoder`，在 [模块注册表](../../rl/policies/modules/registry.py) 中注册为 `hex_terrain_encoder`。示例配置将命名分支 `g_e` 的 `inputs` 依次绑定到 `obs.foot_terrain_scan_heights` 和 `obs.foot_terrain_scan_valid`。[ConfigurableNetwork](../../rl/policies/modules/network.py) 构建时分别校验两个输入切片均为 `F×P`，按模块的 `out_features` 推导下游宽度。沿用命名模块的工件导出和加载接口，记录足序、点序、扫描间距及观测缩放，迁移时与目标配置核对。
+1. **复用扫描布局。** 将 [FootTerrainScan](../../envs/simulators/state/terms/foot_terrain_scan.py) 中的轴坐标枚举提取为扫描器和编码器共用的纯函数，维持按 `(层号, r, q)` 排定的采样顺序。采用 [ANYmal C 扫描验收配置](../../tests/manual/configs/foot_terrain_scan/anymal_c.yaml)，按 RF、LF、RH、LH 的足序使用 4 层、0.12 m 点距和每足 61 点。按参考平面的轴坐标计算各点的邻居。槽位顺序固定为中心 `(0,0)`，再依次取 `(1,0)`、`(0,1)`、`(-1,1)`、`(-1,0)`、`(0,-1)`、`(1,-1)`。边界缺失的邻居指向附加的零值槽，索引表注册为非持久 buffer，由输入布局重建并随模块迁移设备。
+2. **实现逐足卷积。** 读取 `foot_terrain_scan_heights` 与 `foot_terrain_scan_valid`，清零无效高度，并在拼接后的值与有效位末尾附加一个零值槽。初始化时为各网格预计算扁平邻域索引，前向通过一次 `index_select` 获取中心和六个邻居的值与有效位，再用共享的 `Linear(14,16)` 计算局部特征。各方向拥有独立权重，同一组权重用于所有足和采样点。卷积后清零无效中心的特征，再按网格、点、通道的顺序展平。需要激活或压缩逐点特征时，在策略配置中显式接相应的层。
+3. **接入策略配置与工件。** 在 [`modules/terms`](../../rl/policies/modules/terms) 实现 `HexConv`，使用 [模块注册装饰器](../../rl/policies/modules/terms/registry.py) 登记为 `hex_conv`。示例配置将命名分支 `g_e` 的 `inputs` 依次绑定到 `obs.foot_terrain_scan_heights` 和 `obs.foot_terrain_scan_valid`。[ConfigurableNetwork](../../rl/policies/modules/network.py) 构建时将值与有效位的输入宽度交给模块校验，按模块的 `out_features` 推导下游宽度。模块工件沿用现有导出与加载接口。足端扫描观测 term 从扫描器获取测量契约，包括足序、点序、点距、射线命中模式和参考高度，并记录自己的缩放与裁剪设置，供迁移时核对。
 4. **用固定权重验证。** 令中心和六邻居的高度依次为 `1…7`，令卷积高度通道的权重依次为 `1…7`，有效位通道权重及偏置为零。核对激活前的中心输出为 `140`，屏蔽最后一个邻居后为 `91`。另测零层布局、边界补位、单足脉冲、有效零高度、无效槽位夹带非零高度、全无效足及反向传播。通过命名分支比较单步与序列重放的输出，再比较导出前和重新加载后的输出。最后用 ANYmal C 的实际扫描观测跑一次策略前向，核对足序、宽度和设备。
 
 ### 完成标准
 
-邻接表与扫描点序一致，手算结果与张量计算一致，边界或无效高度不会影响应被屏蔽的贡献。逐足输出相互独立，全无效足输出为零，卷积及投影权重可训练。示例配置能构建、前向和重载，真实扫描观测可直接进入编码器，准备阶段的兼容性回归通过。
+邻接表与扫描点序一致，手算结果与张量计算一致，边界或无效高度不会影响应被屏蔽的贡献。卷积的逐足输出相互独立，全无效足的逐点特征为零，卷积权重可训练。示例配置能构建、显式投影、前向和重载，真实扫描观测可直接进入卷积模块，前置扩展 A 的兼容性回归通过。
 
-## 五、阶段 1：技能条件策略与模块迁移
+### 配置与验收
+
+- 足端扫描器和编码器共用 10 层上限，对应每足最多 331 点。
+- [ANYmal C 集成测试配置](../../tests/configs/actor_critic_hex_terrain.yaml) 将扫描高度和有效位依次接入 `g_e`。两个切片各为 244 维，`g_e` 输出 3904 维逐点特征。配置先用独立的 `elu` 激活，再用无偏置线性层 `terrain_features` 将其压到 128 维。测试用 actor 结合这些特征、机身线速度和指令生成 12 维动作。集成测试会启用 [ANYmal C 足端扫描](../../tests/manual/configs/foot_terrain_scan/anymal_c.yaml)，并将 `foot_terrain_scan_heights` 和 `foot_terrain_scan_valid` 加入任务观测。
+- 策略配置的 `grid_count` 表示并列网格数，默认为 1。`channels` 指定每点的卷积通道数。输出宽度为网格数、每网格点数和通道数的乘积。策略在构建时使用两个输入切片的宽度推导布局，独立使用的 `HexConv` 在首次前向时从张量宽度推导。宽度对不上、点数无法组成完整蜂窝，或布局确定后宽度发生变化时会报错。ANYmal C 每个切片 244 维，四个网格各 61 点，对应 4 层。工件保存推导出的点序，用于重载校验。高度缩放在 `foot_terrain_scan_heights.scale` 配置，观测管理器在组装观测时应用。迁移独立模块时，将源扫描观测 term 的 `checkpoint_state_dict()` 与权重工件一同保存，由目标 term 的 `validate_observation_contract()` 校验，再通过策略工件接口装载权重。完整检查点恢复时，扫描布局和观测设置随环境状态校验。
+- [卷积测试](../../tests/test_hex_conv.py) 覆盖手算结果 140 和 91、边界补位、无效中心、全无效网格、网格隔离与梯度，并比较单步和序列输出、磁盘工件重载与同名继承。[观测测试](../../tests/test_observation_manager.py) 在输入宽度相同的情况下分别改变足序、点序、点距、命中模式、参考高度、缩放和裁剪，验证目标 term 会拒绝迁移。
+- [ANYmal C 集成测试](../../tests/test_policy_compatibility_baseline.py) 通过 runner 加载示例策略，核对实际扫描的足序、点序、点距和高度缩放，并比较命名分支与直接编码真实扫描的结果。MuJoCo 用于实际扫描前向，Isaac Sim 的相关回归覆盖状态管理器与配置路径。
+
+在 `quadruped_rl` 环境中，本阶段、兼容性基线和检查点回归共 **207 项通过**，包括扁平邻域取数与逐网格取数的输出及梯度对照、独立工件重载和非 GRU 模块的循环回放。Isaac Sim 状态管理器与射线配置验证共 **2 项通过**，核心与 MuJoCo 回归共 **1379 项通过、11 项跳过**。
+
+```text
+python -m pytest -q tests/test_hex_conv.py tests/test_policy_compatibility_baseline.py tests/test_configurable_actor_critic.py tests/test_storage.py tests/test_on_policy_runner.py tests/test_stage_workflow.py tests/test_observation_manager.py tests/test_foot_terrain_scan.py tests/test_declarative_checkpoint.py tests/test_play_checkpoint.py
+python -m pytest -q tests/test_isaac_simulator.py -k "state_manager_configuration or ground_ray_requirement"
+python -m pytest -q -m "core or mujoco"
+```
+
+## 五、前置扩展 C：策略网络拓扑可视化
+
+### 阶段目标
+
+从 [策略 YAML](../../configs/policies) 离线生成网络拓扑图，用于在训练前检查 Actor 和 Critic 的数据流、观测字段绑定、分支合并顺序和各层特征宽度。阶段 1 开始用该工具检查技能条件、编码器和 Motor 的连接。
+
+### 具体实施方案
+
+1. **提供离线命令。** 在 `tools` 下新增 `render_policy_topology`，输入一份策略 YAML，输出包含 Mermaid 图的 Markdown。单独提供 YAML 时绘制配置声明的连线，并为未知维度保留 `obs.shape`、`action.shape` 等符号。可额外提供完整观测宽度、观测字段切片与动作维度，再补全可解析的数值宽度。离线解析无需启动仿真、执行策略前向或加载权重。
+2. **共用策略配置解析规则。** 从 [ConfigurableNetwork](../../rl/policies/modules/network.py) 的现有解析逻辑提取可复用的结构描述，由网络构建器和绘图工具共同使用。省略 `inputs` 时，首层接收当前网络的输入，后续层接收前一层输出。显式输入支持完整观测、命名观测字段、前序模块输出及切片。多路输入按配置顺序拼接，图中标注各路顺序和切片范围。`terrain_activation.shape` 等尺寸引用只用于计算节点宽度，图中的数据连线按 `inputs` 生成。
+3. **按一次前向的数据流绘图。** Actor 和 Critic 分区，动作分布接在 Actor 输出后，Critic 标出标量价值输出。保留 YAML 中的模块名称和类型，嵌套 `sequential` 展开成子图。循环模块标注隐藏状态宽度，图中按单步前向显示节点。
+
+拟议命令如下。
+
+```powershell
+python -m tools.render_policy_topology configs/policies/actor_critic_direct_actuation.yaml -o policy_topology.md
+```
+
+### 预期拓扑
+
+以 [ANYmal C 蜂窝扫描测试配置](../../tests/configs/actor_critic_hex_terrain.yaml) 为例。扫描高度和有效位各为 244 维，`HexConv` 输出 `4 × 61 × 16 = 3904` 维特征。显式线性层将其投影为 128 维地形特征，再与 3 维基座线速度、11 维指令按图中顺序拼成 142 维。完整观测为 608 维，Actor 向动作分布提供 12 维输出。 [ANYmal C 验收配置与观测基线](../../tests/test_policy_compatibility_baseline.py)
+
+```mermaid
+flowchart LR
+    H["扫描高度 · 244"]
+    M["扫描有效位 · 244"]
+    V["基座线速度 · 3"]
+    C["指令 · 11"]
+    O["完整观测 · 608"]
+
+    subgraph A["Actor"]
+        direction LR
+        G["g_e · HexConv<br/>4 网格 × 61 点 × 16 通道"]
+        E["terrain_activation · ELU"]
+        P["terrain_features<br/>Linear 3904 → 128"]
+        J["拼接 · 142"]
+        L["hidden<br/>Linear 142 → 128"]
+        T["ELU"]
+        U["Linear 128 → 12"]
+        G --> E --> P
+        P -->|③| J
+        J --> L --> T --> U
+    end
+
+    H -->|①| G
+    M -->|②| G
+    V -->|①| J
+    C -->|②| J
+    U --> D["对角高斯动作分布"]
+
+    subgraph B["Critic"]
+        direction LR
+        B1["Linear 608 → 256"] --> B2["ELU"]
+        B2 --> B3["Linear 256 → 128"] --> B4["ELU"]
+        B4 --> B5["Linear 128 → 1"]
+    end
+
+    O --> B1
+    B5 --> Q["状态价值"]
+```
+
+### 完成标准
+
+- [默认直驱策略](../../configs/policies/actor_critic_direct_actuation.yaml) 仅凭 YAML 即可生成拓扑图，正确显示 Actor 和 Critic 的隐式串联、动作分布及符号维度。
+- 配合 ANYmal C 的观测和动作维度绘制蜂窝扫描策略，核对图中的节点、连线和宽度。交换两路扫描输入后，图中保持各路宽度并交换输入顺序标记。
+- 用包含嵌套网络、输出切片和跨层引用的小配置逐条核对连线和切片范围。错误引用须指出所属网络、模块及输入。策略构建与前向回归通过。
+
+
+## 六、阶段 1：技能条件策略与模块迁移
 
 ### 阶段目标
 
@@ -115,7 +200,7 @@ python -m pytest -q tests/test_policy_compatibility_baseline.py tests/test_confi
 
 用两种 one-hot 输入和已知权重验证编码进入正确分支；固定输入下，工件重新装载前后 Motor 输出一致。字段或动作维度不兼容时在构建阶段给出明确错误。
 
-## 六、阶段 2：技能选择、残差与时序输出
+## 七、阶段 2：技能选择、残差与时序输出
 
 ### 阶段目标
 
@@ -123,7 +208,7 @@ python -m pytest -q tests/test_policy_compatibility_baseline.py tests/test_confi
 
 ### 具体实施方案
 
-1. **装配选择器与动作分支。** 加载阶段 1 的 `g_p`、`g_g`、Motor 并冻结参数。`g_e` 使用前置扩展的六邻域编码器处理扫描高度与有效位。Skill MLP 接收本体、指令、特权编码和扫描编码。按命名输出或现有切片分别取得技能向量和 `action_dim` 宽的残差；技能向量送入 `g_g`，最后用 `Add` 合并 Motor 输出与残差，再建立动作分布。
+1. **装配选择器与动作分支。** 加载阶段 1 的 `g_p`、`g_g`、Motor 并冻结参数。`g_e` 使用前置扩展 B 的六邻域编码器处理扫描高度与有效位。Skill MLP 接收本体、指令、特权编码和扫描编码。按命名输出或现有切片分别取得技能向量和 `action_dim` 宽的残差；技能向量送入 `g_g`，最后用 `Add` 合并 Motor 输出与残差，再建立动作分布。
 2. **一次前向取得辅助量。** 在线路径复用 `forward_with_outputs`。在 `ConfigurableNetwork` 的显式状态序列路径按名称收集各步输出并沿时间维堆叠，将技能向量、基础动作和残差与最终动作一同交给调用方。沿用 `forward_sequence` 现有默认返回形式；辅助输出和动作共享同一次 GRU 状态推进。
 3. **保留可求导的相邻残差。** 在更新时对连续观测片段重算残差，以回合边界和前驱是否存在构造有效对掩码。小批次若从回合中段开始，可多取一个前驱步作为上下文；缺失前驱的首项标为无效。将有效对和残差交给 PPO 的可选辅助目标入口，采集期间保存的脱图张量仅供对照。
 4. **用已知序列定位错位。** 一维残差取 `[1,3,8,9]`，第三步为新回合首帧，有效差值应为 `2` 和 `1`。再加入第二个环境并打乱环境顺序，复核同一结果。单独从 Motor 输出反传到技能分支，检查冻结权重和可训练输入两侧的梯度。
@@ -132,7 +217,7 @@ python -m pytest -q tests/test_policy_compatibility_baseline.py tests/test_confi
 
 残差置零时输出等于基础动作；使用手算序列核对相邻残差项，覆盖并行环境和回合边界。用一次反向传播验证冻结 Motor 的参数无梯度，梯度可经过 Motor 的输入到达选择器。
 
-## 七、阶段 3：教师标注、学生执行与序列重放
+## 八、阶段 3：教师标注、学生执行与序列重放
 
 ### 阶段目标
 
@@ -149,7 +234,7 @@ python -m pytest -q tests/test_policy_compatibility_baseline.py tests/test_confi
 
 用输出可区分的教师和学生替身验证三种用法。检查送往环境的动作来源、标签与样本的对应关系，以及 PPO 轨迹中的动作与旧对数概率是否来自同一执行策略。在线单步与带重置掩码的序列重放一致。仅装载学生工件、仅传入部署字段时可独立推理。
 
-## 八、阶段 4：基于转移的在线隐变量校正
+## 九、阶段 4：基于转移的在线隐变量校正
 
 ### 阶段目标
 
@@ -166,7 +251,7 @@ python -m pytest -q tests/test_policy_compatibility_baseline.py tests/test_confi
 
 用固定预测器、校正器和两步转移逐项验证更新值与发生时刻；改变下一帧只影响后续决策。并行运行两路估计，检查缓存独立、分布输出和样本标识正确。终止和截断时正确处理末帧并清除相应环境历史。
 
-## 九、阶段 5：主动探测扩展点
+## 十、阶段 5：主动探测扩展点
 
 ### 阶段目标
 
@@ -182,8 +267,8 @@ python -m pytest -q tests/test_policy_compatibility_baseline.py tests/test_confi
 
 在一段固定转移序列中完成运动、探测、恢复运动的切换，动作来源与校正器收到的执行动作一致；可按步提取计算信息指标所需的数据。探测目标、奖励公式和收益评估由后续实验定义。
 
-## 十、审核与执行顺序
+## 十一、审核与执行顺序
 
 审核重点是各角色的可见字段、冻结模块的梯度边界、教师标签与执行动作的对应关系，以及校正目标对应的隐变量和时刻。优先复用 rl/policies 下的配置、模块和工件机制，仅在现有接口不能传递必需数据时扩展算法、storage 或 runner。
 
-审核后先建立兼容性基线，接着实施蜂窝扫描六邻域编码器，再推进阶段 1 至 5。阶段 1 的平地 Motor 可独立开发，阶段 2 和阶段 3 的扫描分支使用前置扩展的编码器。每阶段记录配置样例、接口变更、验证命令及结果，并同步更新进展表。阶段间迁移用固定权重工件验证，各阶段均可在前序模型尚未训练时开发和验收。
+依次执行前置扩展 A、B、C，再推进阶段 1 至 5。阶段 1 使用前置扩展 C 的拓扑图核对技能条件、编码器和 Motor 的连接。阶段 2 和阶段 3 的扫描分支使用前置扩展 B 的卷积模块。每阶段记录配置样例、接口变更、验证命令及结果，并同步更新进展表。阶段间迁移用固定权重工件验证，各阶段均可在前序模型尚未训练时开发和验收。

@@ -1,4 +1,5 @@
 import math
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -136,10 +137,7 @@ def test_policy_rollout_baseline(runtime_context, tmp_path, recurrent, end_flag)
     assert torch.equal(torch.cat(seen_indices).sort().values, torch.arange(6))
 
 
-@pytest.mark.mujoco
-@pytest.mark.parametrize("scan_enabled", [False, True], ids=["default", "scan"])
-def test_anymal_c_policy_baseline(runtime_context, tmp_path, monkeypatch, scan_enabled):
-    pytest.importorskip("mujoco")
+def anymal_c_component(tmp_path, scan_enabled, *, scan_height_scale=1.0):
     config_dir = ROOT / "configs"
     experiment = load_yaml(config_dir / "anymal_c_mujoco_cpu_velocity_phase.yaml")
     components = {}
@@ -159,7 +157,7 @@ def test_anymal_c_policy_baseline(runtime_context, tmp_path, monkeypatch, scan_e
         scan = load_yaml(ROOT / "tests/manual/configs/foot_terrain_scan/anymal_c.yaml")
         simulator["simulator_state_manager_config"] = {"terms": {"foot_terrain_scan": scan}}
         task["observation_manager_config"]["terms"].update(
-            foot_terrain_scan_heights={"clip_range": [-1.0, 0.6]},
+            foot_terrain_scan_heights={"clip_range": [-1.0, 0.6], "scale": scan_height_scale},
             foot_terrain_scan_valid={},
         )
     for name, data in (
@@ -170,7 +168,14 @@ def test_anymal_c_policy_baseline(runtime_context, tmp_path, monkeypatch, scan_e
         path = tmp_path / f"{name}.yaml"
         path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
         components[name] = ComponentInfo(components[name].type, path)
-    component = Component(**components)
+    return Component(**components)
+
+
+@pytest.mark.mujoco
+@pytest.mark.parametrize("scan_enabled", [False, True], ids=["default", "scan"])
+def test_anymal_c_policy_baseline(runtime_context, tmp_path, monkeypatch, scan_enabled):
+    pytest.importorskip("mujoco")
+    component = anymal_c_component(tmp_path, scan_enabled)
     runner = OnPolicyRunner(runtime_context)
     resumed = OnPolicyRunner(runtime_context)
     try:
@@ -297,4 +302,80 @@ def test_anymal_c_policy_baseline(runtime_context, tmp_path, monkeypatch, scan_e
             assert resumed.current_iteration == 1
     finally:
         resumed.close()
+        runner.close()
+
+
+@pytest.mark.mujoco
+def test_anymal_c_hex_terrain_policy(runtime_context, tmp_path):
+    pytest.importorskip("mujoco")
+    component = replace(
+        anymal_c_component(tmp_path, scan_enabled=True, scan_height_scale=0.5),
+        policy=ComponentInfo("actor_critic", ROOT / "tests/configs/actor_critic_hex_terrain.yaml"),
+    )
+    runner = OnPolicyRunner(runtime_context)
+    try:
+        runner.config_update(component, max_iterations=1, rollout_length=4, stage_index=0)
+        env = runner.environment
+        policy = runner.algorithm.policy
+        scan = env.simulator.simulator_state_manager.terms["foot_terrain_scan"]
+        encoder = policy.actor.get_submodule("g_e")
+        assert encoder.get_extra_state()["axial_coordinates"] == scan.axial_coordinates
+        assert encoder.layers == 4
+        model = env.simulator.model_context
+        height_term = env.task.observation_manager.terms["foot_terrain_scan_heights"]
+        contract = height_term.checkpoint_state_dict()
+        assert contract["scale"] == 0.5
+        scan_layout = contract["scan_layout"]
+        assert scan_layout == scan.checkpoint_state_dict()["scan"]
+        assert scan_layout["feet"] == tuple(model.geom_names[i] for i in model.foot_geom_ids.tolist())
+        assert scan_layout["axial_coordinates"] == scan.axial_coordinates
+        assert scan_layout["spacing"] == 0.12
+        height_term.validate_observation_contract(contract)
+        validity_term = env.task.observation_manager.terms["foot_terrain_scan_valid"]
+        validity_term.validate_observation_contract(validity_term.checkpoint_state_dict())
+        torch.testing.assert_close(
+            scan.offsets[1:7].norm(dim=-1), scan.offsets.new_full((6,), 0.12),
+        )
+        obs = env.reset()
+        state = env.simulator.get_state()
+        assert state.foot_terrain_scan_valid.any()
+        with torch.no_grad():
+            action, features = policy.actor_forward_with_outputs(
+                obs, ["g_e", "terrain_activation", "terrain_features"],
+            )
+            scan_block = torch.cat((
+                state.foot_terrain_scan_heights.flatten(1).clamp(-1, 0.6) * height_term.scale,
+                state.foot_terrain_scan_valid.flatten(1).to(obs),
+            ), dim=-1)
+            torch.testing.assert_close(features["g_e"], encoder(scan_block))
+            assert features["g_e"].shape == (2, 4 * 61 * 16)
+            torch.testing.assert_close(
+                features["terrain_activation"], torch.nn.functional.elu(features["g_e"]),
+            )
+            projection = policy.actor.get_submodule("terrain_features")
+            assert features["terrain_features"].shape == (2, 128)
+            torch.testing.assert_close(
+                features["terrain_features"], projection(features["terrain_activation"]),
+            )
+            assert features["g_e"].device == action.device == obs.device
+            assert action.shape == (2, 12)
+            assert torch.isfinite(action).all()
+
+        policy.save_module_artifacts(tmp_path / "modules")
+        artifact = torch.load(tmp_path / "modules" / "actor" / "g_e.pt", weights_only=True)
+        restored_config = load_yaml(component.policy.config)
+        restored_config["actor"][0] = {
+            "type": "g_e",
+            "inputs": restored_config["actor"][0]["inputs"],
+        }
+        restored = ConfigurableActorCritic(runtime_context)
+        restored.config_update(
+            component=component, obs_dim=env.observation_dim, action_dim=env.action_dim,
+            observation_slices=env.observation_slices, module_artifacts={"actor.g_e": artifact},
+            **restored_config,
+        )
+        with torch.no_grad():
+            _, restored_features = restored.actor_forward_with_outputs(obs, "g_e")
+            torch.testing.assert_close(restored_features["g_e"], features["g_e"])
+    finally:
         runner.close()

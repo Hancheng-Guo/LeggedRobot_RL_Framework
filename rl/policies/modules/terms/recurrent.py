@@ -1,6 +1,29 @@
 import torch
+from typing import Protocol, runtime_checkable
+
+from .registry import register_module
 
 
+@runtime_checkable
+class StatefulModule(Protocol):
+    """A module whose recurrent state is a tensor of shape [batch, state_width]."""
+
+    @property
+    def in_features(self) -> int: ...
+    @property
+    def out_features(self) -> int: ...
+    def forward_step(self, inputs: torch.Tensor) -> torch.Tensor: ...
+    def forward_with_state(
+        self, inputs: torch.Tensor, state: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]: ...
+    def get_state(
+        self, batch_size: int | None = None,
+        device: torch.device | None = None, dtype: torch.dtype | None = None,
+    ) -> torch.Tensor: ...
+    def reset_state(self, env_ids: torch.Tensor | None = None) -> None: ...
+
+
+@register_module("gru")
 class StatefulGRU(torch.nn.Module):
     """GRU module with policy-owned state for vectorized environments."""
 
@@ -38,6 +61,16 @@ class StatefulGRU(torch.nn.Module):
             None,
             persistent=False,
         )
+
+
+    @property
+    def in_features(self) -> int:
+        return self.gru.input_size
+
+
+    @property
+    def out_features(self) -> int:
+        return self.hidden_size
 
 
     @property

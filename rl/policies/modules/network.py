@@ -4,10 +4,17 @@ from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeGuard
 
-from .recurrent import StatefulGRU
-from .registry import build_module
+from .terms import StatefulModule, build_module_from_inputs
+
+
+def _is_stateful(module: torch.nn.Module) -> TypeGuard[StatefulModule]:
+    # Most modules are feed-forward, so skip the full protocol check for them.
+    return (
+        hasattr(module, "forward_with_state")
+        and isinstance(module, StatefulModule)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,6 +268,11 @@ class ConfigurableNetwork(torch.nn.Sequential):
             module_config = spec.config
         else:
             module_type_name = spec.config.get("type")
+            artifact_config = spec.artifact.get("config")
+            if not isinstance(artifact_config, Mapping):
+                raise TypeError(
+                    f"Artifact {module_type_name!r} has no valid config."
+                )
             unsupported_parameters = set(spec.config) - {
                 "type",
                 "in_features",
@@ -272,14 +284,9 @@ class ConfigurableNetwork(torch.nn.Sequential):
                     "its saved structure. Unsupported parameters: "
                     f"{sorted(unsupported_parameters)}."
                 )
-            artifact_config = spec.artifact.get("config")
-            if not isinstance(artifact_config, Mapping):
-                raise TypeError(
-                    f"Artifact {module_type_name!r} has no valid config."
-                )
             module_config = dict(artifact_config)
 
-        module = self._build_module(
+        module, module_config = self._build_module(
             module_config,
             input_features=input_features,
             input_dimensions=input_dimensions,
@@ -480,8 +487,6 @@ class ConfigurableNetwork(torch.nn.Sequential):
         out_features = getattr(module, "out_features", None)
         if isinstance(out_features, int):
             return out_features
-        if isinstance(module, StatefulGRU):
-            return module.hidden_size
         if isinstance(module, ConfigurableNetwork):
             return module.output_features
         if isinstance(module, ConfigurableNetwork._SHAPE_PRESERVING_TYPES):
@@ -499,10 +504,8 @@ class ConfigurableNetwork(torch.nn.Sequential):
         input_features: int,
     ) -> None:
         declared_input_features: int | None = None
-        if isinstance(module, torch.nn.Linear):
+        if isinstance(module, torch.nn.Linear) or _is_stateful(module):
             declared_input_features = module.in_features
-        elif isinstance(module, StatefulGRU):
-            declared_input_features = module.gru.input_size
         elif isinstance(module, ConfigurableNetwork):
             declared_input_features = module._root_input_features
         elif isinstance(module, torch.nn.LayerNorm):
@@ -598,7 +601,7 @@ class ConfigurableNetwork(torch.nn.Sequential):
         variables: Mapping[str, Any] | None,
         module_artifacts: Mapping[str, Mapping[str, Any]],
         input_slices: Mapping[str, slice],
-    ) -> torch.nn.Module:
+    ) -> tuple[torch.nn.Module, dict[str, Any]]:
 
         module_config = dict(config)
         module_type_name = module_config.get("type")
@@ -619,23 +622,19 @@ class ConfigurableNetwork(torch.nn.Sequential):
             nested_variables["obs_dim"] = input_features
             nested_variables["obs.shape"] = input_features
             nested_variables["obs.shape[-1]"] = input_features
-            return ConfigurableNetwork(
+            network = ConfigurableNetwork(
                 modules=nested_modules,
                 variables=nested_variables,
                 module_artifacts=module_artifacts,
                 input_slices=input_slices,
             )
-        if module_type_name == "add":
-            configured_dimensions = module_config.pop(
-                "input_features", input_dimensions
-            )
-            if tuple(configured_dimensions) != input_dimensions:
-                raise ValueError(
-                    "Add 'input_features' must match its configured inputs: "
-                    f"{tuple(configured_dimensions)} != {input_dimensions}."
-                )
-            module_config["input_features"] = input_dimensions
-        return build_module(module_config, variables=variables)
+            return network, dict(config)
+
+        return build_module_from_inputs(
+            module_config,
+            variables=variables,
+            input_dimensions=input_dimensions,
+        )
 
 
     def export_module_artifacts(self) -> dict[str, dict[str, Any]]:
@@ -686,7 +685,11 @@ class ConfigurableNetwork(torch.nn.Sequential):
             current_state = current_module.state_dict()
             previous_state = previous_module.state_dict()
             if current_state.keys() != previous_state.keys() or any(
-                current_state[key].shape != previous_state[key].shape
+                isinstance(current_state[key], torch.Tensor)
+                and (
+                    not isinstance(previous_state[key], torch.Tensor)
+                    or current_state[key].shape != previous_state[key].shape
+                )
                 for key in current_state
             ):
                 raise ValueError(
@@ -698,7 +701,7 @@ class ConfigurableNetwork(torch.nn.Sequential):
     @property
     def is_recurrent(self) -> bool:
         return any(
-            isinstance(module, StatefulGRU)
+            _is_stateful(module)
             or isinstance(module, ConfigurableNetwork) and module.is_recurrent
             for module in self
         )
@@ -776,7 +779,7 @@ class ConfigurableNetwork(torch.nn.Sequential):
         
         state: dict[str, torch.Tensor] = {}
         for name, module in self.named_children():
-            if isinstance(module, StatefulGRU):
+            if _is_stateful(module):
                 state[name] = module.get_state(batch_size, device, dtype)
             elif isinstance(module, ConfigurableNetwork):
                 state.update({
@@ -794,7 +797,7 @@ class ConfigurableNetwork(torch.nn.Sequential):
     ) -> None:
         
         for module in self:
-            if isinstance(module, StatefulGRU):
+            if _is_stateful(module):
                 module.reset_state(env_ids)
             elif isinstance(module, ConfigurableNetwork):
                 module.reset_recurrent_state(env_ids)
@@ -817,7 +820,7 @@ class ConfigurableNetwork(torch.nn.Sequential):
         outputs: dict[str, torch.Tensor] = {}
         for name, module in self.named_children():
             value = self._resolve_inputs(inputs, value, outputs, name)
-            if isinstance(module, StatefulGRU):
+            if _is_stateful(module):
                 value = module.forward_step(value)
             else:
                 value = module(value)
@@ -882,7 +885,7 @@ class ConfigurableNetwork(torch.nn.Sequential):
         state: dict[str, torch.Tensor],
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
 
-        if isinstance(module, StatefulGRU):
+        if _is_stateful(module):
             output, next_module_state = module.forward_with_state(
                 inputs=inputs,
                 state=state[name],
@@ -976,7 +979,7 @@ class ConfigurableNetwork(torch.nn.Sequential):
     def get_recurrent_state_names(self) -> list[str]:
         names: list[str] = []
         for name, module in self.named_children():
-            if isinstance(module, StatefulGRU):
+            if _is_stateful(module):
                 names.append(name)
             elif isinstance(module, ConfigurableNetwork):
                 names.extend(

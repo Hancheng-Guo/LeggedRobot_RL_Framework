@@ -1,6 +1,6 @@
 import math
 import torch
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .base import BaseObservationTerm
@@ -202,13 +202,44 @@ class _FootTerrainObservation(BaseObservationTerm):
                 "terms.foot_terrain_scan."
             )
         self.output_dim = math.prod(shapes[self.field])
+        self._scan_layout = dict(
+            model_context.state_term_output_metadata.get("foot_terrain_scan", {})
+        )
 
 
     def _checkpoint_metadata(self) -> dict[str, Any]:
-        return {
+        metadata: dict[str, Any] = {
             "scale": self.scale,
             "field": self.field,
         }
+        if self._scan_layout:
+            metadata["scan_layout"] = self._scan_layout
+        return metadata
+
+
+    def validate_observation_contract(
+        self,
+        state: Mapping[str, Any],
+    ) -> None:
+        """Validate the source term's metadata before reusing policy weights."""
+        super().validate_checkpoint_state_dict(state)
+
+
+    def validate_checkpoint_state_dict(
+        self,
+        state: Mapping[str, Any],
+    ) -> None:
+        # Older environment checkpoints already validate layout in the simulator.
+        if (
+            self._scan_layout
+            and isinstance(state, Mapping)
+            and "scan_layout" not in state
+        ):
+            state = {
+                "scan_layout": self._scan_layout,
+                **state,
+            }
+        self.validate_observation_contract(state)
 
 
     def playback_state_dict(

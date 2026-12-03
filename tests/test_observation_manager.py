@@ -805,3 +805,49 @@ def test_foot_scan_observations_preserve_occlusion(runtime_context, model_contex
     build(model).load_checkpoint_state_dict(saved)
     assert "scan" not in saved["terms"]["foot_terrain_scan_heights"]
     assert "scan" not in saved["terms"]["foot_terrain_scan_valid"]
+
+
+def test_foot_scan_terms_validate_observation_migration(runtime_context, model_context):
+    height_field = "foot_terrain_scan_heights"
+    valid_field = "foot_terrain_scan_valid"
+    layout = {
+        "feet": ("RF", "LF"),
+        "axial_coordinates": ((0, 0), (1, 0)),
+        "spacing": 0.12,
+        "hit_mode": "visible_ground",
+        "reference_height": 0.5,
+    }
+    model = replace(
+        model_context,
+        state_term_output_shapes={"foot_terrain_scan": {height_field: (2, 2), valid_field: (2, 2)}},
+        state_term_output_metadata={"foot_terrain_scan": layout},
+    )
+    manager = ObservationManager(
+        num_envs=2, context=runtime_context, model_context=model, action_dim=0, command_dim=0,
+        terms={height_field: {"scale": 2.0, "clip_range": [-0.2, 0.3]}, valid_field: {}},
+    )
+    for field in (height_field, valid_field):
+        term = manager.terms[field]
+        source = term.checkpoint_state_dict()
+        term.validate_observation_contract(source)
+        for key, value in (
+            ("spacing", 0.06),
+            ("feet", ("LF", "RF")),
+            ("axial_coordinates", ((1, 0), (0, 0))),
+            ("hit_mode", "first_surface"),
+            ("reference_height", 0.6),
+        ):
+            incompatible = {**source, "scan_layout": {**layout, key: value}}
+            with pytest.raises(ValueError, match=rf"scan_layout\.{key}"):
+                term.validate_observation_contract(incompatible)
+
+        legacy = {key: value for key, value in source.items() if key != "scan_layout"}
+        with pytest.raises(ValueError, match="Checkpoint fields do not match"):
+            term.validate_observation_contract(legacy)
+        term.load_checkpoint_state_dict(legacy)
+
+    height_term = manager.terms[height_field]
+    source = height_term.checkpoint_state_dict()
+    for key, value in (("scale", 1.0), ("clip_range", (-0.1, 0.3))):
+        with pytest.raises(ValueError, match=rf"FootTerrainScanHeights\.{key}"):
+            height_term.validate_observation_contract({**source, key: value})

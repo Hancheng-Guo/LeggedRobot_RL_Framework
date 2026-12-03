@@ -65,6 +65,11 @@ class SimulatorStateManager(CheckpointStateManager):
                 name: dict(term.output_shapes)
                 for name, term in self.terms.items()
             },
+            state_term_output_metadata={
+                name: metadata
+                for name, term in self.terms.items()
+                if (metadata := term.output_metadata())
+            },
         )
 
 

@@ -8,14 +8,14 @@ from .registry import register_simulator_state_term
 from ..frame_buffer import SensorFrameBuffer
 from ..state import SimulatorState
 from ...utils import ModelContext, GROUND_RAY_QUERY, ScanRayProvider
-from utils import RuntimeContext, checkpoint_value
+from utils import RuntimeContext, checkpoint_value, MAX_HEX_POINTS, hex_axial_coordinates
 
 
 @register_simulator_state_term
 class FootTerrainScan(BaseSimulatorStateTerm):
 
     required_capabilities = frozenset((GROUND_RAY_QUERY,))
-    MAX_POINTS_PER_FOOT = 4096
+    MAX_POINTS_PER_FOOT = MAX_HEX_POINTS
 
 
     def __init__(
@@ -114,6 +114,10 @@ class FootTerrainScan(BaseSimulatorStateTerm):
         }
 
 
+    def output_metadata(self) -> dict[str, object]:
+        return checkpoint_value(self._measurement_contract)
+
+
     def _checkpoint_metadata(self) -> dict[str, Any]:
         return {
             "scan": self._measurement_contract,
@@ -170,13 +174,7 @@ class FootTerrainScan(BaseSimulatorStateTerm):
                 "foot_terrain_scan.layers exceeds the per-foot point budget."
             )
 
-        points = []
-        for r in range(-layers, layers + 1):
-            for q in range(-layers, layers + 1):
-                layer = max(abs(q), abs(r), abs(q + r))
-                if layer <= layers:
-                    points.append((layer, r, q))
-        self.axial_coordinates = tuple((q, r) for _, r, q in sorted(points))
+        self.axial_coordinates = hex_axial_coordinates(layers)
         self.point_indices = {
             coordinate: index
             for index, coordinate in enumerate(self.axial_coordinates)

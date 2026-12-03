@@ -119,46 +119,52 @@
         <td colspan="3">
             <a href="policy_architecture_development_plan_zh.md"><b>策略架构开发</b></a>
         </td>
-        <td><b>已完成 1/7</b></td>
+        <td><b>已完成 2/8</b></td>
     </tr>
     <tr>
         <td>1</td>
-        <td>准备阶段</td>
+        <td>前置扩展 A</td>
         <td>建立现有策略接口的兼容性基线，核对观测字段、网络输出与检查点恢复</td>
         <td>已完成</td>
     </tr>
     <tr>
         <td>2</td>
-        <td>前置扩展</td>
+        <td>前置扩展 B</td>
         <td>支持蜂窝扫描的逐足六邻域卷积、有效位处理和地形特征导出</td>
-        <td>待实施</td>
+        <td>已完成</td>
     </tr>
     <tr>
         <td>3</td>
+        <td>前置扩展 C</td>
+        <td>从策略 YAML 生成 Actor 和 Critic 的网络拓扑图</td>
+        <td>待实施</td>
+    </tr>
+    <tr>
+        <td>4</td>
         <td>阶段 1</td>
         <td>支持技能条件输入、编码器和 Motor 组合及工件导出</td>
         <td>待实施</td>
     </tr>
     <tr>
-        <td>4</td>
+        <td>5</td>
         <td>阶段 2</td>
         <td>支持冻结技能模块、残差动作和时序辅助输出</td>
         <td>待实施</td>
     </tr>
     <tr>
-        <td>5</td>
+        <td>6</td>
         <td>阶段 3</td>
         <td>支持执行者与标注者切换、序列标签对齐及学生独立推理</td>
         <td>待实施</td>
     </tr>
     <tr>
-        <td>6</td>
+        <td>7</td>
         <td>阶段 4</td>
         <td>支持基于转移的隐变量更新、分布输出与并行状态隔离</td>
         <td>待实施</td>
     </tr>
     <tr>
-        <td>7</td>
+        <td>8</td>
         <td>阶段 5</td>
         <td>核对探测动作、执行反馈与信息指标所需扩展点</td>
         <td>待细化</td>

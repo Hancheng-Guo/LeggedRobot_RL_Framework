@@ -16,6 +16,11 @@ class BaseSimulatorStateTerm(CheckpointStateOwner, ABC):
     frame_buffer: SensorFrameBuffer | None = None
 
 
+    def output_metadata(self) -> dict[str, object]:
+        """Describe the layout and meaning of this term's outputs."""
+        return {}
+
+
     def __init__(
         self,
         name: str,

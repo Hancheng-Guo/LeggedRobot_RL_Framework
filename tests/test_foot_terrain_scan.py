@@ -124,6 +124,14 @@ def test_scan_config_validation(runtime_context, model_context, params):
         _manager(runtime_context, model_context, HorizontalPlaneRayQuery(0.), **params)
 
 
+def test_scan_layer_limit(runtime_context, model_context):
+    query = HorizontalPlaneRayQuery(0.)
+    manager, _ = _manager(runtime_context, model_context, query, layers=10)
+    assert manager.terms["foot_terrain_scan"].point_count == 331
+    with pytest.raises(ValueError, match="per-foot point budget"):
+        _manager(runtime_context, model_context, query, layers=11)
+
+
 def test_scan_rejects_unknown_config_parameter(runtime_context, model_context):
     with pytest.raises(TypeError, match="origin_height"):
         _manager(runtime_context, model_context, HorizontalPlaneRayQuery(0.), origin_height=.6)

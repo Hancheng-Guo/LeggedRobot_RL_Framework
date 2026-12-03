@@ -8,12 +8,14 @@
 - Callback：`runners/callbacks/registry.py`
 - Algorithm：`rl/algorithms/registry.py`
 - Policy：`rl/policies/registry.py`
-- Network module：`rl/policies/modules/registry.py`
+- Network module：`rl/policies/modules/terms/registry.py`
 - Environment：[envs/registry.py](../envs/registry.py)
 - Simulator 和 Task：分别见 [simulator 注册表](../envs/simulators/registry.py)和 [task 注册表](../envs/tasks/registry.py)
 - Action、Command、Observation、Reward、Termination、Curriculum term：各 manager 的 `terms/registry.py`
 
 Manager term 使用装饰器注册后，配置名通常由类名转换得到：action/observation/reward/termination/curriculum 使用 snake_case；command 使用类名本身。新增字段应放在 term 的构造函数参数中，然后在 YAML 的 term 配置或 `params` 中传入。
+
+带隐藏状态的网络模块通过 `@register_module` 注册，并实现 [`StatefulModule`](../rl/policies/modules/terms/recurrent.py) 规定的输入输出宽度、在线单步、显式状态回放与重置接口。显式状态使用 `[环境数, 状态宽度]` 张量，序列回放保持在线状态独立。
 
 ## 以新增奖励项为例
 

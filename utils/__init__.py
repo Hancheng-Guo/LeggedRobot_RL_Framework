@@ -11,6 +11,12 @@ from .component import (
     create_component_info,
 )
 from .config import get_yaml_value, load_yaml
+from .hex_layout import (
+    HEX_KERNEL_OFFSETS,
+    MAX_HEX_POINTS,
+    hex_axial_coordinates,
+    hex_layers_for_points,
+)
 from .logging import (
     LOG_FORMAT,
     ColoredFormatter,
@@ -42,6 +48,11 @@ __all__ = (
 
     "get_yaml_value",
     "load_yaml",
+
+    "MAX_HEX_POINTS",
+    "HEX_KERNEL_OFFSETS",
+    "hex_axial_coordinates",
+    "hex_layers_for_points",
 
     "LOG_FORMAT",
     "ColoredFormatter",

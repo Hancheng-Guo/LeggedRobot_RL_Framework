@@ -1,33 +1,26 @@
+"""Register and construct policy module terms."""
+
 import torch.nn as nn
 from collections.abc import Callable, Mapping
 from typing import Any, TypeVar
 
-from .operators import Add
-from .recurrent import StatefulGRU
-
-
-MODULE_TYPE_MAP: dict[str, type[nn.Module]] = {
-    "linear": nn.Linear,
-    "relu": nn.ReLU,
-    "tanh": nn.Tanh,
-    "elu": nn.ELU,
-    "gelu": nn.GELU,
-    "silu": nn.SiLU,
-    "layer_norm": nn.LayerNorm,
-    "dropout": nn.Dropout,
-    "identity": nn.Identity,
-    "gru": StatefulGRU,
-    "add": Add,
-}
+MODULE_TYPE_MAP: dict[str, type[nn.Module]] = {}
 
 
 ModuleType = TypeVar("ModuleType", bound=nn.Module)
+ModuleBuilder = Callable[
+    [dict[str, Any], tuple[int, ...]], tuple[nn.Module, dict[str, Any]]
+]
+_MODULE_BUILDERS: dict[str, ModuleBuilder] = {}
 
 
 def register_module(
     name: str,
+    *,
+    build_from_inputs: ModuleBuilder | None = None,
 ) -> Callable[[type[ModuleType]], type[ModuleType]]:
-    
+    """Register a module and discover its builder unless one is given explicitly."""
+
     if not name:
         raise ValueError("Module registration name cannot be empty.")
 
@@ -36,7 +29,14 @@ def register_module(
     ) -> type[ModuleType]:
         if name in MODULE_TYPE_MAP:
             raise ValueError(f"Module type {name!r} is already registered.")
+        builder = build_from_inputs
+        if builder is None:
+            builder = getattr(module_type, "build_from_inputs", None)
+        if builder is not None and not callable(builder):
+            raise TypeError(f"Module type {name!r} must define a callable input builder.")
         MODULE_TYPE_MAP[name] = module_type
+        if builder is not None:
+            _MODULE_BUILDERS[name] = builder
         return module_type
 
     return decorator
@@ -46,7 +46,18 @@ def build_module(
     config: Mapping[str, Any],
     variables: Mapping[str, Any] | None = None,
 ) -> nn.Module:
-    
+    module, _ = build_module_from_inputs(config, variables=variables)
+    return module
+
+
+def build_module_from_inputs(
+    config: Mapping[str, Any],
+    variables: Mapping[str, Any] | None = None,
+    *,
+    input_dimensions: tuple[int, ...] | None = None,
+) -> tuple[nn.Module, dict[str, Any]]:
+    """Build a module and return its config with any inferred artifact parameters."""
+
     module_config = dict(config)
     module_type_name = module_config.pop("type", None)
 
@@ -77,8 +88,12 @@ def build_module(
         }
 
     module_type = MODULE_TYPE_MAP[module_type_name]
+    builder = _MODULE_BUILDERS.get(module_type_name)
     try:
-        return module_type(**module_config)
+        if builder is not None and input_dimensions is not None:
+            module, inferred = builder(module_config, input_dimensions)
+            return module, {**config, **inferred}
+        return module_type(**module_config), dict(config)
     except TypeError as error:
         raise TypeError(
             f"Invalid parameters for module {module_type_name!r}: "

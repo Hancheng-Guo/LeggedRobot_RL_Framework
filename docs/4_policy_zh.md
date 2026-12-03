@@ -30,7 +30,9 @@ critic:
 - `action.shape`、`action.shape[-1]`：动作维度；
 - `obs.<term>.shape`、`obs.<term>.shape[-1]`：某 observation term 的维度。
 
-连续动作使用 diagonal_gaussian。initial_std 为初始标准差，min_std 与 max_std 为标准差的下、上限，配置时取 0 < min_std ≤ initial_std ≤ max_std。action_dim 由环境提供。
+当前 PPO 使用 `distribution.type: diagonal_gaussian`。`initial_std` 为初始标准差，`min_std` 与 `max_std` 为标准差的下、上限，配置时取 `0 < min_std ≤ initial_std ≤ max_std`。部署时可用 `act(obs, deterministic=True)` 直接取均值。
+
+`distribution.type: deterministic` 始终将 Actor 的输出作为动作，适用于直接输出动作的推理。两种类型的 `action_dim` 都由环境提供。
 
 模块通用写法：
 

@@ -103,6 +103,36 @@ def test_configurable_actor_critic_builds_and_evaluates(
     assert output.action.dtype == runtime_context.dtype
 
 
+def test_configurable_actor_critic_uses_actor_output_as_deterministic_action(
+    runtime_context: RuntimeContext,
+) -> None:
+    policy = ConfigurableActorCritic(context=runtime_context)
+    policy.config_update(
+        component=make_component(),
+        obs_dim=3,
+        action_dim=2,
+        actor=ACTOR_CONFIG,
+        critic=CRITIC_CONFIG,
+        distribution={"type": "deterministic"},
+    )
+    obs = torch.randn(4, 3, device=runtime_context.device, dtype=runtime_context.dtype)
+    expected = policy.actor_forward(obs)
+    samples = policy.get_action_distribution(obs).sample(torch.Size([2]))
+    torch.testing.assert_close(samples, expected.expand(2, -1, -1))
+
+    for deterministic in (False, True):
+        result = policy.act(obs, deterministic=deterministic)
+        torch.testing.assert_close(result.action, expected, rtol=0, atol=0)
+        torch.testing.assert_close(result.log_prob, obs.new_zeros((4,)))
+
+    actions = expected.detach().clone()
+    actions[0, 0] += 1
+    evaluation = policy.evaluate_actions(obs, actions)
+    torch.testing.assert_close(evaluation.log_prob, obs.new_tensor([-torch.inf, 0, 0, 0]))
+    torch.testing.assert_close(evaluation.entropy, obs.new_zeros((4,)))
+    assert not tuple(policy.action_distribution.parameters())
+
+
 def test_configurable_actor_critic_resolves_obs_dim(
     runtime_context: RuntimeContext,
 ) -> None:

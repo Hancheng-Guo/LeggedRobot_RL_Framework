@@ -1,0 +1,30 @@
+# ANYmal C MuJoCo preview fixture with the integration test's foot scanner.
+model_path: ./assets/anymal_c/MJCF/scene.xml
+sim_dt: 0.002
+frame_skip: 10
+step_workers: 1
+render_mode: null
+foot_geom_names: [RF, LF, RH, LH]
+leg_joint_names:
+  - RF_HFE
+  - RF_KFE
+  - LF_HFE
+  - LF_KFE
+  - RH_HFE
+  - RH_KFE
+  - LH_HFE
+  - LH_KFE
+floor_geom_names: [floor]
+foot_contact_force_threshold: 15.0
+reset_keyframe: standing
+
+simulator_state_manager_config:
+  terms:
+    foot_terrain_scan:
+      mount_names: [scan_rf, scan_lf, scan_rh, scan_lh]
+      reference_height: 0.50
+      spacing: 0.12
+      layers: 4
+      max_distance: 2.0
+      max_angle_deg: 90.0
+      hit_mode: visible_ground

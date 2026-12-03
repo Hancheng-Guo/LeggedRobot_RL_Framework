@@ -137,6 +137,43 @@
             }
         },
         {
+            "label": "Tool: Preview Policy Topology",
+            "icon": { "id": "type-hierarchy" },
+            "type": "process",
+            "command": "${command:python.interpreterPath}",
+            "args": [
+                "-m",
+                "tools.render_policy_topology",
+                "${input:policyTopologyConfig}"
+            ],
+            "problemMatcher": [],
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated",
+                "focus": true
+            },
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "windows": {
+                "type": "shell",
+                "command": "&",
+                "args": [
+                    "'${command:python.interpreterPath}'",
+                    "-m",
+                    "tools.render_policy_topology",
+                    "'${input:policyTopologyConfig}'"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}",
+                    "shell": {
+                        "executable": "powershell.exe",
+                        "args": ["-NoProfile", "-Command"]
+                    }
+                }
+            }
+        },
+        {
             "label": "Tool: Play Checkpoint (Video)",
             "icon": { "id": "play-circle" },
             "type": "process",
@@ -489,6 +526,12 @@
             "id": "tensorboardLogdir",
             "type": "promptString",
             "description": "Run name or log dir (blank: latest)",
+            "default": ""
+        },
+        {
+            "id": "policyTopologyConfig",
+            "type": "promptString",
+            "description": "Main experiment YAML path (relative to the workspace or absolute)",
             "default": ""
         },
         {

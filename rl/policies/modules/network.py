@@ -1,7 +1,7 @@
 import torch
 import re
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, TypeGuard
@@ -31,6 +31,14 @@ class _ModuleSpec:
     inherit: bool
     trainable: bool
     artifact: Mapping[str, Any] | None
+
+
+@dataclass(frozen=True, slots=True)
+class NetworkModuleInfo:
+    config: Mapping[str, Any]
+    inputs: tuple[_InputReference, ...]
+    output_features: int
+    has_explicit_name: bool
 
 
 class ConfigurableNetwork(torch.nn.Sequential):
@@ -64,7 +72,7 @@ class ConfigurableNetwork(torch.nn.Sequential):
         input_slices: Mapping[str, slice] | None = None,
     ) -> None:
         
-        self._validate_module_configs(modules)
+        self.validate_module_configs(modules)
         if variables is not None and not isinstance(variables, Mapping):
             raise TypeError("Network 'variables' must be a mapping.")
         if input_slices is not None and not isinstance(input_slices, Mapping):
@@ -105,7 +113,7 @@ class ConfigurableNetwork(torch.nn.Sequential):
 
 
     @staticmethod
-    def _validate_module_configs(
+    def validate_module_configs(
         modules: Sequence[Mapping[str, Any]],
     ) -> None:
         if isinstance(modules, (str, bytes)) or not isinstance(
@@ -178,12 +186,15 @@ class ConfigurableNetwork(torch.nn.Sequential):
                 "mappings."
             )
         for index, raw_config in enumerate(modules):
-            spec = self._parse_module_spec(
+            spec = self.parse_module_spec(
                 raw_config=raw_config,
                 index=index,
-                available_modules=set(named_modules),
+                available_modules=named_modules.keys(),
                 artifacts=artifacts,
+                observation_fields=self._input_slices.keys(),
             )
+            if raw_config.get("name") is not None or spec.artifact is not None:
+                self._explicit_names.add(spec.name)
             self._input_sources[spec.name] = spec.inputs
             input_dimensions = self._resolve_input_dimensions(spec.name)
             input_features = sum(input_dimensions)
@@ -207,13 +218,16 @@ class ConfigurableNetwork(torch.nn.Sequential):
         return named_modules
 
 
-    def _parse_module_spec(
-        self,
+    @classmethod
+    def parse_module_spec(
+        cls,
         raw_config: Mapping[str, Any],
         index: int,
-        available_modules: set[str],
+        available_modules: Collection[str],
         artifacts: Mapping[str, Mapping[str, Any]],
+        observation_fields: Collection[str] | None,
     ) -> _ModuleSpec:
+        """Resolve a declaration's name and input references without building it."""
 
         config = dict(raw_config)
         explicit_name = config.pop("name", None)
@@ -228,8 +242,8 @@ class ConfigurableNetwork(torch.nn.Sequential):
 
         if (
             not isinstance(name, str)
-            or self._MODULE_NAME_PATTERN.fullmatch(name) is None
-            or name.upper() in self._WINDOWS_RESERVED_NAMES
+            or cls._MODULE_NAME_PATTERN.fullmatch(name) is None
+            or name.upper() in cls._WINDOWS_RESERVED_NAMES
             or name == "obs"
         ):
             raise ValueError(
@@ -242,13 +256,12 @@ class ConfigurableNetwork(torch.nn.Sequential):
         if not isinstance(trainable, bool):
             raise TypeError("Module 'trainable' must be a boolean.")
 
-        inputs = self._parse_inputs(
+        inputs = cls._parse_inputs(
             raw_inputs=raw_inputs,
             module_name=name,
             available_modules=available_modules,
+            observation_fields=observation_fields,
         )
-        if explicit_name is not None or artifact is not None:
-            self._explicit_names.add(name)
 
         return _ModuleSpec(
             name, config, inputs, inherit, trainable, artifact
@@ -384,7 +397,10 @@ class ConfigurableNetwork(torch.nn.Sequential):
         return resolved
 
 
-    def _uses_root_input(self, spec: _ModuleSpec) -> bool:
+    def _uses_root_input(
+        self,
+        spec: _ModuleSpec,
+    ) -> bool:
         if len(spec.inputs) != 1 or spec.inputs[0].feature_slice is not None:
             return False
         source = spec.inputs[0].source
@@ -430,6 +446,19 @@ class ConfigurableNetwork(torch.nn.Sequential):
     def output_features(self) -> int:
         final_name = next(reversed(self._modules))
         return self._output_features[final_name]
+
+
+    def describe_module(
+        self,
+        name: str,
+    ) -> NetworkModuleInfo:
+        """Return the resolved module configuration and wiring without exposing mutable network state."""
+        return NetworkModuleInfo(
+            config=deepcopy(self._module_configs[name]),
+            inputs=self._input_sources[name],
+            output_features=self._output_features[name],
+            has_explicit_name=name in self._explicit_names,
+        )
 
 
     def _resolve_input_dimensions(
@@ -524,11 +553,13 @@ class ConfigurableNetwork(torch.nn.Sequential):
             )
 
 
+    @classmethod
     def _parse_inputs(
-        self,
+        cls,
         raw_inputs: Any,
         module_name: str,
-        available_modules: set[str],
+        available_modules: Collection[str],
+        observation_fields: Collection[str] | None,
     ) -> tuple[_InputReference, ...]:
 
         if raw_inputs is None:
@@ -542,7 +573,7 @@ class ConfigurableNetwork(torch.nn.Sequential):
         if not sources or any(not isinstance(source, str) for source in sources):
             raise TypeError(f"Module {module_name!r} inputs must be strings.")
         references = tuple(
-            self._parse_input_reference(source, module_name)
+            cls._parse_input_reference(source, module_name)
             for source in sources
         )
         for reference in references:
@@ -551,7 +582,13 @@ class ConfigurableNetwork(torch.nn.Sequential):
                 continue
             if source.startswith("obs."):
                 field = source.removeprefix("obs.")
-                if field not in self._input_slices:
+                if (
+                    not field
+                    or (
+                        observation_fields is not None
+                        and field not in observation_fields
+                    )
+                ):
                     raise KeyError(
                         f"Unknown observation field {field!r} for module "
                         f"{module_name!r}."

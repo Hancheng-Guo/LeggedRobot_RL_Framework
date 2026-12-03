@@ -119,7 +119,7 @@
         <td colspan="3">
             <a href="policy_architecture_development_plan_zh.md"><b>策略架构开发</b></a>
         </td>
-        <td><b>已完成 2/8</b></td>
+        <td><b>已完成 3/8</b></td>
     </tr>
     <tr>
         <td>1</td>
@@ -137,7 +137,7 @@
         <td>3</td>
         <td>前置扩展 C</td>
         <td>从策略 YAML 生成 Actor 和 Critic 的网络拓扑图</td>
-        <td>待实施</td>
+        <td>已完成</td>
     </tr>
     <tr>
         <td>4</td>

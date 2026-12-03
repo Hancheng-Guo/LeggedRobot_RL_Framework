@@ -2,7 +2,7 @@
 
 > 更新时间：2026-12-03（Asia/Shanghai）
 >
-> 当前进度：前置扩展 A（兼容性基线）和 B（六邻域卷积）已验收，下一项为前置扩展 C（策略网络拓扑可视化）。
+> 当前进度：前置扩展 A 至 C 已验收，下一项为阶段 1 的技能条件策略与模块迁移。
 
 本计划完善项目的策略架构，使 policy 能通过配置组合更丰富的网络结构，并接入监督预训练、教师标注、PPO 微调等训练模式。开发以 `rl/policies` 为主，交付可复用的网络模块、观测与状态接口、模块迁移能力、示例配置和架构验收用例。算法、采样存储和 runner 优先沿用现有接口，按训练模式补齐所需数据与反馈。
 
@@ -14,7 +14,7 @@
 |---|---|---|---|
 | 1 | 前置扩展 A | 建立现有策略接口的兼容性基线，核对观测字段、网络输出与检查点恢复 | 已完成 |
 | 2 | 前置扩展 B | 支持蜂窝扫描的逐足六邻域卷积、有效位处理和地形特征导出 | 已完成 |
-| 3 | 前置扩展 C | 从策略 YAML 生成 Actor 和 Critic 的网络拓扑图 | 待实施 |
+| 3 | 前置扩展 C | 从策略 YAML 生成 Actor 和 Critic 的网络拓扑图 | 已完成 |
 | 4 | 阶段 1 | 支持技能条件输入、编码器和 Motor 组合及工件导出 | 待实施 |
 | 5 | 阶段 2 | 支持冻结技能模块、残差动作和时序辅助输出 | 待实施 |
 | 6 | 阶段 3 | 支持执行者与标注者切换、序列标签对齐及学生独立推理 | 待实施 |
@@ -119,18 +119,40 @@ python -m pytest -q -m "core or mujoco"
 
 ### 阶段目标
 
-从 [策略 YAML](../../configs/policies) 离线生成网络拓扑图，用于在训练前检查 Actor 和 Critic 的数据流、观测字段绑定、分支合并顺序和各层特征宽度。阶段 1 开始用该工具检查技能条件、编码器和 Motor 的连接。
+从 [实验主 YAML](../../configs/anymal_c_mujoco_cpu_velocity_phase.yaml) 生成各 stage 的策略拓扑，用于在训练前检查 Actor 和 Critic 的数据流、观测字段绑定、分支合并顺序和各层特征宽度。阶段 1 开始用该工具检查技能条件、编码器和 Motor 的连接。
 
 ### 具体实施方案
 
-1. **提供离线命令。** 在 `tools` 下新增 `render_policy_topology`，输入一份策略 YAML，输出包含 Mermaid 图的 Markdown。单独提供 YAML 时绘制配置声明的连线，并为未知维度保留 `obs.shape`、`action.shape` 等符号。可额外提供完整观测宽度、观测字段切片与动作维度，再补全可解析的数值宽度。离线解析无需启动仿真、执行策略前向或加载权重。
-2. **共用策略配置解析规则。** 从 [ConfigurableNetwork](../../rl/policies/modules/network.py) 的现有解析逻辑提取可复用的结构描述，由网络构建器和绘图工具共同使用。省略 `inputs` 时，首层接收当前网络的输入，后续层接收前一层输出。显式输入支持完整观测、命名观测字段、前序模块输出及切片。多路输入按配置顺序拼接，图中标注各路顺序和切片范围。`terrain_activation.shape` 等尺寸引用只用于计算节点宽度，图中的数据连线按 `inputs` 生成。
-3. **按一次前向的数据流绘图。** Actor 和 Critic 分区，动作分布接在 Actor 输出后，Critic 标出标量价值输出。保留 YAML 中的模块名称和类型，嵌套 `sequential` 展开成子图。循环模块标注隐藏状态宽度，图中按单步前向显示节点。
+1. **从实验主 YAML 解析 stage。** 每个 stage 使用生效的组件配置，列表较短时沿用最后一项。工具以单环境、无渲染模式读取实际观测切片和动作维度，再构建策略获取各层数值宽度。过程中无需开始训练、执行策略前向或读取检查点。每个 stage 输出一张 Mermaid 图。
+2. **画出实际数据流。** Actor 和 Critic 上下排列，共享观测从子图外直接连到各自的首个处理节点。箭头只表示数据流。拼接与拆分用虚线边框标识，切片范围标在切片节点上。显式声明或从上一 stage 复用的 `sequential` 都能展开。
+3. **保持横向布局。** 默认使用 ELK 对齐 Actor 和 Critic 的中心线，可用 `--layout dagre` 选择 Dagre。节点宽度随文字调整，高度统一保持三行。节点依次显示名称、加粗的类型及尺寸，缺少的行省略，其余文字整体居中。拼接显示为 `[a,b,c] → x`，拆分显示为 `x → [a,b,c]`。循环层还标出状态宽度。动作分布接在 Actor 最后一层之后，Critic 输出标量价值。
 
-拟议命令如下。
+从项目根目录执行以下命令。终端会显示 `temp/` 下的相对路径，可在 VS Code 中打开。查看后切回终端，按回车删除本次生成的临时子目录并正常退出。终端输入结束时也会清理。
 
 ```powershell
-python -m tools.render_policy_topology configs/policies/actor_critic_direct_actuation.yaml -o policy_topology.md
+python -m tools.render_policy_topology configs/anymal_c_mujoco_cpu_velocity_phase.yaml
+```
+
+如需保留结果，使用 `-o policy_topology.md` 保存到指定位置。管道或脚本可使用 `--stdout` 直接取得 Markdown。
+
+Typora 和 VS Code 的预览区都随当前图的显示高度调整。VS Code 可以用内置预览的平移和缩放控件查看图表。
+
+各 stage 使用相同观测和动作接口时，可用 `--dimensions` 提供已知尺寸来跳过环境初始化。也可以直接输入策略 YAML 查看单张图，此时未知维度会保留为符号。`observation_slices` 采用左闭右开区间，需列出策略引用的命名观测字段。
+
+```yaml
+obs_dim: 608
+action_dim: 12
+observation_slices:
+  base_linear_velocity: [0, 3]
+  command: [10, 21]
+  foot_terrain_scan_heights: [120, 364]
+  foot_terrain_scan_valid: [364, 608]
+```
+
+将这份维度配置保存为 `anymal_dimensions.yaml`，即可生成带数值宽度的蜂窝扫描拓扑图。
+
+```powershell
+python -m tools.render_policy_topology tests/configs/actor_critic_hex_terrain.yaml --dimensions anymal_dimensions.yaml -o anymal_policy_topology.md
 ```
 
 ### 预期拓扑
@@ -138,49 +160,111 @@ python -m tools.render_policy_topology configs/policies/actor_critic_direct_actu
 以 [ANYmal C 蜂窝扫描测试配置](../../tests/configs/actor_critic_hex_terrain.yaml) 为例。扫描高度和有效位各为 244 维，`HexConv` 输出 `4 × 61 × 16 = 3904` 维特征。显式线性层将其投影为 128 维地形特征，再与 3 维基座线速度、11 维指令按图中顺序拼成 142 维。完整观测为 608 维，Actor 向动作分布提供 12 维输出。 [ANYmal C 验收配置与观测基线](../../tests/test_policy_compatibility_baseline.py)
 
 ```mermaid
+---
+config:
+  layout: elk
+  htmlLabels: false
+  markdownAutoWrap: false
+  flowchart:
+    minNodeWidth: 0
+    padding: 10
+    wrappingWidth: 1000
+---
 flowchart LR
-    H["扫描高度 · 244"]
-    M["扫描有效位 · 244"]
-    V["基座线速度 · 3"]
-    C["指令 · 11"]
-    O["完整观测 · 608"]
-
-    subgraph A["Actor"]
+    obs("`Observations
+608`"):::dataNode
+    classDef default height:70.8px,y:-35.4px
+    classDef dataNode height:70.8px,y:-35.4px,rx:35.4px,ry:35.4px
+    classDef routing height:70.8px,y:-35.4px,stroke-dasharray: 5 4
+    subgraph actor["`**Actor**`"]
         direction LR
-        G["g_e · HexConv<br/>4 网格 × 61 点 × 16 通道"]
-        E["terrain_activation · ELU"]
-        P["terrain_features<br/>Linear 3904 → 128"]
-        J["拼接 · 142"]
-        L["hidden<br/>Linear 142 → 128"]
-        T["ELU"]
-        U["Linear 128 → 12"]
-        G --> E --> P
-        P -->|③| J
-        J --> L --> T --> U
+        actor_0["`g_e
+**hex_conv**
+488 → 3904`"]
+        actor_0_concat["`**Concat**
+[244,244] → 488`"]:::routing
+        actor_0_concat --> actor_0
+        actor_field_0 --> actor_0_concat
+        actor_field_1 --> actor_0_concat
+        actor_1["`terrain_activation
+**elu**
+3904 → 3904`"]
+        actor_0 --> actor_1
+        actor_2["`terrain_features
+**linear**
+3904 → 128`"]
+        actor_1 --> actor_2
+        actor_3["`hidden
+**linear**
+142 → 128`"]
+        actor_3_concat["`**Concat**
+[3,11,128] → 142`"]:::routing
+        actor_3_concat --> actor_3
+        actor_field_2 --> actor_3_concat
+        actor_field_3 --> actor_3_concat
+        actor_2 --> actor_3_concat
+        actor_4["`**elu**
+128 → 128`"]
+        actor_3 --> actor_4
+        actor_5["`**linear**
+128 → 12`"]
+        actor_4 --> actor_5
+        actor_obs_split["`**Split**
+608 → [244,244,3,11]`"]:::routing
+        actor_field_0("`obs.foot_terrain_scan_heights
+244`"):::dataNode
+        actor_obs_split --> actor_field_0
+        actor_field_1("`obs.foot_terrain_scan_valid
+244`"):::dataNode
+        actor_obs_split --> actor_field_1
+        actor_field_2("`obs.base_linear_velocity
+3`"):::dataNode
+        actor_obs_split --> actor_field_2
+        actor_field_3("`obs.command
+11`"):::dataNode
+        actor_obs_split --> actor_field_3
     end
-
-    H -->|①| G
-    M -->|②| G
-    V -->|①| J
-    C -->|②| J
-    U --> D["对角高斯动作分布"]
-
-    subgraph B["Critic"]
+    subgraph critic["`**Critic**`"]
         direction LR
-        B1["Linear 608 → 256"] --> B2["ELU"]
-        B2 --> B3["Linear 256 → 128"] --> B4["ELU"]
-        B4 --> B5["Linear 128 → 1"]
+        critic_0["`**linear**
+608 → 256`"]
+        critic_1["`**elu**
+256 → 256`"]
+        critic_0 --> critic_1
+        critic_2["`**linear**
+256 → 128`"]
+        critic_1 --> critic_2
+        critic_3["`**elu**
+128 → 128`"]
+        critic_2 --> critic_3
+        critic_4["`**linear**
+128 → 1`"]
+        critic_3 --> critic_4
     end
-
-    O --> B1
-    B5 --> Q["状态价值"]
+    obs --> actor_obs_split
+    obs --> critic_0
+    actor_5 --> distribution["`**diagonal_gaussian**
+12 → 12`"]
+    critic_4 --> value("`State value
+1`"):::dataNode
 ```
 
 ### 完成标准
 
-- [默认直驱策略](../../configs/policies/actor_critic_direct_actuation.yaml) 仅凭 YAML 即可生成拓扑图，正确显示 Actor 和 Critic 的隐式串联、动作分布及符号维度。
-- 配合 ANYmal C 的观测和动作维度绘制蜂窝扫描策略，核对图中的节点、连线和宽度。交换两路扫描输入后，图中保持各路宽度并交换输入顺序标记。
+- 从 ANYmal C 实验主 YAML 生成数值维度图。多阶段配置每阶段输出一图，覆盖沿用组件配置及复用模块。
+- 配合 ANYmal C 的观测和动作维度绘制蜂窝扫描策略，核对共享观测入口、独立拼接和拆分节点。交换两路扫描输入后，检查连线按实际配置顺序换序。
 - 用包含嵌套网络、输出切片和跨层引用的小配置逐条核对连线和切片范围。错误引用须指出所属网络、模块及输入。策略构建与前向回归通过。
+
+### 验收记录
+
+已从 ANYmal C 实验主 YAML 生成带数值维度的横向拓扑图。[拓扑测试](../../tests/test_render_policy_topology.py) 覆盖多阶段复用模块、环境观测宽度随任务变化、两路扫描输入换序、GRU 状态宽度、切片和无效引用。[ANYmal C 集成用例](../../tests/test_policy_compatibility_baseline.py) 使用 MuJoCo 环境实际提供的观测切片核对蜂窝卷积的拓扑尺寸。
+
+在 `quadruped_rl` 中，定向回归 **69 项通过**，此前的核心与 MuJoCo 全量回归 **1388 项通过、11 项跳过**。Windows 交互终端确认按回车会删除本次生成的子目录并正常退出。
+
+```powershell
+python -m pytest -q tests/test_render_policy_topology.py tests/test_configurable_actor_critic.py tests/test_hex_conv.py tests/test_policy_compatibility_baseline.py
+python -m pytest -q -m "core or mujoco"
+```
 
 
 ## 六、阶段 1：技能条件策略与模块迁移

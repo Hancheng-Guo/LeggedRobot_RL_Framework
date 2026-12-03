@@ -60,11 +60,88 @@ class DiagonalGaussian(BaseActionDistribution):
         return torch.distributions.Normal(mean, std)
 
 
+class _PointMass(torch.distributions.Distribution):
+    """One point mass per action coordinate, as with Gaussian batch dimensions."""
+
+    arg_constraints = {}
+    support = torch.distributions.constraints.real
+    has_rsample = True
+
+    def __init__(
+        self,
+        action: torch.Tensor,
+    ) -> None:
+        self._action = action
+        super().__init__(batch_shape=action.shape)
+
+
+    @property
+    def mean(self) -> torch.Tensor:
+        return self._action
+
+
+    def sample(
+        self,
+        sample_shape: torch.Size = torch.Size(),
+    ) -> torch.Tensor:
+        return self.rsample(sample_shape).detach()
+
+
+    def rsample(
+        self,
+        sample_shape: torch.Size = torch.Size(),
+    ) -> torch.Tensor:
+        return self._action.expand(self._extended_shape(sample_shape))
+
+
+    def log_prob(
+        self,
+        value: torch.Tensor,
+    ) -> torch.Tensor:
+        if self._validate_args:
+            self._validate_sample(value)
+        return torch.where(
+            value == self._action,
+            self._action.new_zeros(()),
+            self._action.new_full((), -math.inf),
+        )
+
+
+    def entropy(self) -> torch.Tensor:
+        return torch.zeros_like(self._action)
+
+
+class DeterministicAction(BaseActionDistribution):
+    """Use the Actor output directly as the action."""
+
+    def __init__(
+        self,
+        action_dim: int,
+    ) -> None:
+        super().__init__()
+        if action_dim <= 0:
+            raise ValueError("'action_dim' must be greater than 0.")
+        self.action_dim = action_dim
+
+
+    def forward(
+        self,
+        parameters: torch.Tensor,
+    ) -> torch.distributions.Distribution:
+        if parameters.ndim < 2 or parameters.shape[-1] != self.action_dim:
+            raise ValueError(
+                "Actor output must have shape [batch, action_dim] with "
+                f"action_dim {self.action_dim}, got {tuple(parameters.shape)}."
+            )
+        return _PointMass(parameters)
+
+
 ACTION_DISTRIBUTION_TYPE_MAP: dict[
     str,
     type[BaseActionDistribution],
 ] = {
     "diagonal_gaussian": DiagonalGaussian,
+    "deterministic": DeterministicAction,
 }
 
 

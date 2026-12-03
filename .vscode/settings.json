@@ -10,6 +10,7 @@
     "commandvariable.remember.persistent.file": "${workspaceFolder}${pathSeparator}.vscode${pathSeparator}remember.json",
     "explorer.autoReveal": false,
     "outline.collapseItems": "alwaysCollapse",
+    "markdown-mermaid.resizable": false,
     "workbench.colorCustomizations": {
         "editor.wordHighlightBackground": "#FFD70030",
         "editor.wordHighlightBorder": "#a68d00",

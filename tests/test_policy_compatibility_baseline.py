@@ -10,6 +10,7 @@ from rl.algorithms.ppo import PPO
 from rl.policies import ConfigurableActorCritic
 from rl.policies.modules.network import ConfigurableNetwork
 from runners import OnPolicyRunner
+from tools.render_policy_topology import render_policy
 from utils import Component, ComponentInfo, load_yaml
 
 
@@ -321,6 +322,16 @@ def test_anymal_c_hex_terrain_policy(runtime_context, tmp_path):
         encoder = policy.actor.get_submodule("g_e")
         assert encoder.get_extra_state()["axial_coordinates"] == scan.axial_coordinates
         assert encoder.layers == 4
+        topology = render_policy(load_yaml(component.policy.config), {
+            "obs_dim": env.observation_dim,
+            "action_dim": env.action_dim,
+            "observation_slices": {
+                name: [extent.start, extent.stop] for name, extent in env.observation_slices.items()
+            },
+        }, networks=(policy.actor, policy.critic))
+        assert f"g_e\n**hex_conv**\n{encoder.in_features} → {encoder.out_features}" in topology
+        assert f"**linear**\n{env.observation_dim} → 256" in topology
+        assert f"**linear**\n128 → {policy.actor.output_features}" in topology
         model = env.simulator.model_context
         height_term = env.task.observation_manager.terms["foot_terrain_scan_heights"]
         contract = height_term.checkpoint_state_dict()

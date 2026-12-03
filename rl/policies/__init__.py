@@ -10,6 +10,7 @@ from .actor_critic import ActorCritic
 from .configurable_actor_critic import ConfigurableActorCritic
 from .distributions import (
     BaseActionDistribution,
+    DeterministicAction,
     DiagonalGaussian,
     build_action_distribution,
     register_action_distribution,
@@ -31,6 +32,7 @@ __all__ = (
     "ConfigurableActorCritic",
 
     "BaseActionDistribution",
+    "DeterministicAction",
     "DiagonalGaussian",
     "build_action_distribution",
     "register_action_distribution",

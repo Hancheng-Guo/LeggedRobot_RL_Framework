@@ -395,7 +395,9 @@ class QuadrupedalCommandAdaptiveGaitPhaseHeightL2(BaseRewardTerm):
         landing_distance: float,
         lift_height: float = 0.08,
         std: float = 0.08,
-        *args, **kwargs,
+        *args,
+        use_foot_phase_commands: bool = True,
+        **kwargs,
     ) -> None:
 
         super().__init__(*args, **kwargs)
@@ -417,6 +419,7 @@ class QuadrupedalCommandAdaptiveGaitPhaseHeightL2(BaseRewardTerm):
         self.landing_distance = -landing_distance
         self.lift_height = lift_height
         self.std = std
+        self.use_foot_phase_commands = use_foot_phase_commands
 
 
     def compute(
@@ -445,18 +448,19 @@ class QuadrupedalCommandAdaptiveGaitPhaseHeightL2(BaseRewardTerm):
             )
         foot_phase = torch.cat((phase, phase.flip(-1)), dim=-1)
 
-        phase_real = _named_tensor_squeeze(task_context, _FOOT_PHASE_REAL_NAME)
-        phase_imag = _named_tensor_squeeze(task_context, _FOOT_PHASE_IMAG_NAME)
-        for name, value in (
-            (_FOOT_PHASE_REAL_NAME, phase_real),
-            (_FOOT_PHASE_IMAG_NAME, phase_imag),
-        ):
-            if value.shape != foot_phase.shape:
-                raise ValueError(
-                    f"'{name}' must have shape {tuple(foot_phase.shape)}."
-                )
+        if self.use_foot_phase_commands:
+            phase_real = _named_tensor_squeeze(task_context, _FOOT_PHASE_REAL_NAME)
+            phase_imag = _named_tensor_squeeze(task_context, _FOOT_PHASE_IMAG_NAME)
+            for name, value in (
+                (_FOOT_PHASE_REAL_NAME, phase_real),
+                (_FOOT_PHASE_IMAG_NAME, phase_imag),
+            ):
+                if value.shape != foot_phase.shape:
+                    raise ValueError(
+                        f"'{name}' must have shape {tuple(foot_phase.shape)}."
+                    )
 
-        foot_phase = foot_phase + torch.atan2(phase_imag, phase_real)
+            foot_phase = foot_phase + torch.atan2(phase_imag, phase_real)
         lifted_phase_height = (
             self.landing_distance +
             self.lift_height * torch.sin(foot_phase)

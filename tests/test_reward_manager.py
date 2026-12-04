@@ -1451,6 +1451,36 @@ def test_command_adaptive_gait_phase_height_l2_exp_registers_and_averages(
     )
 
 
+def test_command_adaptive_gait_phase_height_can_use_only_task_phase(
+    runtime_context,
+    model_context,
+):
+    phase_model_context = replace(
+        model_context,
+        geom_names=("floor", "base", "thigh", "FL", "FR", "RL", "RR"),
+        geom_body_ids=torch.arange(7),
+        foot_geom_ids=torch.tensor([3, 4, 5, 6]),
+    )
+    params = {
+        "name": "quadrupedal_command_adaptive_gait_phase_height_l2_exp",
+        "context": runtime_context,
+        "model_context": phase_model_context,
+        "landing_distance": 0.22,
+        "lift_height": 0.12,
+    }
+    with_commands = QuadrupedalCommandAdaptiveGaitPhaseHeightL2Exp(**params)
+    task_phase_only = QuadrupedalCommandAdaptiveGaitPhaseHeightL2Exp(
+        **params, use_foot_phase_commands=False,
+    )
+    task_context = make_phase_gait_context()
+    make_gait_phase_state(runtime_context, task_context)
+    expected = with_commands.compute(task_context)
+    del task_context.command["foot_phase_real"]
+    del task_context.command["foot_phase_imag"]
+
+    torch.testing.assert_close(task_phase_only.compute(task_context), expected)
+
+
 @pytest.mark.parametrize("name", ["foot_phase_real", "foot_phase_imag"])
 def test_command_adaptive_gait_phase_height_checks_phase_shift_shape(
     runtime_context,

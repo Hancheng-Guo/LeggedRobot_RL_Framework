@@ -1,0 +1,27 @@
+distribution:
+  type: diagonal_gaussian
+  initial_std: 0.5
+  min_std: 0.1
+  max_std: 1.0
+
+
+actor:
+  - {name: g_e, type: hex_conv, inputs: &scan_inputs [obs.foot_terrain_scan_heights, obs.foot_terrain_scan_valid], grid_count: 4, channels: 8}
+  - {name: terrain_activation, type: elu, inputs: g_e}
+  - {name: terrain_features, type: linear, inputs: terrain_activation, in_features: input.shape, out_features: 128, bias: false}
+  - {type: linear, inputs: [terrain_features, {obs_except: *scan_inputs}], in_features: input.shape, out_features: 256}
+  - {type: elu}
+  - {type: linear, in_features: 256, out_features: 128}
+  - {type: elu}
+  - {type: linear, in_features: 128, out_features: action.shape}
+
+
+critic:
+  - {name: g_e, type: hex_conv, inputs: *scan_inputs, grid_count: 4, channels: 4}
+  - {name: terrain_activation, type: elu, inputs: g_e}
+  - {name: terrain_features, type: linear, inputs: terrain_activation, in_features: input.shape, out_features: 128, bias: false}
+  - {type: linear, inputs: [terrain_features, {obs_except: *scan_inputs}], in_features: input.shape, out_features: 128}
+  - {type: elu}
+  - {type: linear, in_features: 128, out_features: 64}
+  - {type: elu}
+  - {type: linear, in_features: 64, out_features: 1}

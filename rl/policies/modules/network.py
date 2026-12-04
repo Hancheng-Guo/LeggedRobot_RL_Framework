@@ -3,7 +3,7 @@ import re
 from collections import OrderedDict
 from collections.abc import Collection, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, TypeGuard
 
 from .terms import StatefulModule, build_module_from_inputs
@@ -21,6 +21,8 @@ def _is_stateful(module: torch.nn.Module) -> TypeGuard[StatefulModule]:
 class _InputReference:
     source: str
     feature_slice: slice | None = None
+    excluded_fields: tuple[str, ...] = ()
+    observation_slices: tuple[slice, ...] = ()
 
 
 @dataclass(slots=True)
@@ -193,6 +195,11 @@ class ConfigurableNetwork(torch.nn.Sequential):
                 artifacts=artifacts,
                 observation_fields=self._input_slices.keys(),
             )
+            spec.inputs = tuple(
+                self._resolve_observation_complement(reference, spec.name)
+                if reference.excluded_fields else reference
+                for reference in spec.inputs
+            )
             if raw_config.get("name") is not None or spec.artifact is not None:
                 self._explicit_names.add(spec.name)
             self._input_sources[spec.name] = spec.inputs
@@ -202,7 +209,7 @@ class ConfigurableNetwork(torch.nn.Sequential):
                 spec=spec,
                 input_features=input_features,
                 input_dimensions=input_dimensions,
-                variables=variables,
+                variables={**variables, "input.shape": input_features},
                 artifacts=artifacts,
             )
             if not spec.trainable:
@@ -401,7 +408,11 @@ class ConfigurableNetwork(torch.nn.Sequential):
         self,
         spec: _ModuleSpec,
     ) -> bool:
-        if len(spec.inputs) != 1 or spec.inputs[0].feature_slice is not None:
+        if (
+            len(spec.inputs) != 1
+            or spec.inputs[0].feature_slice is not None
+            or spec.inputs[0].observation_slices
+        ):
             return False
         source = spec.inputs[0].source
         return source == "obs" or (
@@ -469,7 +480,11 @@ class ConfigurableNetwork(torch.nn.Sequential):
         dimensions: list[int] = []
         for reference in self._input_sources[module_name]:
             source = reference.source
-            if source in {"obs", "$previous"}:
+            if reference.observation_slices:
+                dimensions.append(sum(
+                    span.stop - span.start for span in reference.observation_slices
+                ))
+            elif source in {"obs", "$previous"}:
                 if source == "$previous" and self._output_features:
                     previous_name = next(reversed(self._output_features))
                     dimensions.append(self._output_features[previous_name])
@@ -564,30 +579,35 @@ class ConfigurableNetwork(torch.nn.Sequential):
 
         if raw_inputs is None:
             return (_InputReference("$previous"),)
-        if isinstance(raw_inputs, str):
+        if isinstance(raw_inputs, (str, Mapping)):
             sources = (raw_inputs,)
         elif isinstance(raw_inputs, Sequence):
             sources = tuple(raw_inputs)
         else:
-            raise TypeError(f"Module {module_name!r} inputs must be strings.")
-        if not sources or any(not isinstance(source, str) for source in sources):
-            raise TypeError(f"Module {module_name!r} inputs must be strings.")
+            raise TypeError(
+                f"Module {module_name!r} requires an input reference or a "
+                "sequence of input references."
+            )
+        if not sources:
+            raise TypeError(f"Module {module_name!r} inputs must not be empty.")
         references = tuple(
             cls._parse_input_reference(source, module_name)
             for source in sources
         )
         for reference in references:
             source = reference.source
+            for field in reference.excluded_fields:
+                if observation_fields is not None and field not in observation_fields:
+                    raise KeyError(
+                        f"Unknown observation field {field!r} in 'obs_except' "
+                        f"for module {module_name!r}."
+                    )
             if source in {"obs", "$previous"}:
                 continue
             if source.startswith("obs."):
                 field = source.removeprefix("obs.")
-                if (
-                    not field
-                    or (
-                        observation_fields is not None
-                        and field not in observation_fields
-                    )
+                if not field or (
+                    observation_fields is not None and field not in observation_fields
                 ):
                     raise KeyError(
                         f"Unknown observation field {field!r} for module "
@@ -604,9 +624,16 @@ class ConfigurableNetwork(torch.nn.Sequential):
     @classmethod
     def _parse_input_reference(
         cls,
-        source: str,
+        source: Any,
         module_name: str,
     ) -> _InputReference:
+        if isinstance(source, Mapping) and source.keys() == {"obs_except"}:
+            return cls._parse_observation_complement(source["obs_except"], module_name)
+        if not isinstance(source, str):
+            raise TypeError(
+                f"Inputs for module {module_name!r} must be strings or "
+                "an 'obs_except' mapping."
+            )
         match = cls._INPUT_REFERENCE_PATTERN.fullmatch(source)
         if match is None:
             raise ValueError(
@@ -628,6 +655,53 @@ class ConfigurableNetwork(torch.nn.Sequential):
             source=match.group("source"),
             feature_slice=slice(start, stop),
         )
+
+
+    @staticmethod
+    def _parse_observation_complement(
+        exclusions: Any,
+        module_name: str,
+    ) -> _InputReference:
+        if (
+            isinstance(exclusions, (str, bytes))
+            or not isinstance(exclusions, Sequence)
+            or not exclusions
+            or any(
+                not isinstance(field, str)
+                or not field.startswith("obs.")
+                or field == "obs."
+                for field in exclusions
+            )
+        ):
+            raise TypeError(
+                f"'obs_except' for module {module_name!r} must be a non-empty "
+                "sequence of 'obs.<term>' references."
+            )
+        return _InputReference(
+            source="obs",
+            excluded_fields=tuple(field.removeprefix("obs.") for field in exclusions),
+        )
+
+
+    def _resolve_observation_complement(
+        self,
+        reference: _InputReference,
+        module_name: str,
+    ) -> _InputReference:
+        excluded_slices = (self._input_slices[field] for field in reference.excluded_fields)
+        kept_slices = []
+        start = 0
+        for excluded in sorted(excluded_slices, key=lambda span: span.start):
+            if start < excluded.start:
+                kept_slices.append(slice(start, excluded.start))
+            start = max(start, excluded.stop)
+        if start < self._root_input_features:
+            kept_slices.append(slice(start, self._root_input_features))
+        if not kept_slices:
+            raise ValueError(
+                f"'obs_except' for module {module_name!r} excludes all observations."
+            )
+        return replace(reference, observation_slices=tuple(kept_slices))
 
 
     @staticmethod
@@ -980,7 +1054,10 @@ class ConfigurableNetwork(torch.nn.Sequential):
         values: list[torch.Tensor] = []
         for reference in self._input_sources[module_name]:
             source = reference.source
-            if source == "$previous":
+            if reference.observation_slices:
+                parts = [root_input[..., span] for span in reference.observation_slices]
+                value = parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)
+            elif source == "$previous":
                 value = previous_output
             elif source == "obs":
                 value = root_input

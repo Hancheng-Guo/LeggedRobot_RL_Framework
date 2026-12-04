@@ -252,7 +252,14 @@ class _MermaidGraph:
                     else:
                         endpoint = outputs[source]
                     sources.append(endpoint)
-                    widths.append(_input_width(endpoint, source, reference.feature_slice))
+                    if reference.observation_slices:
+                        widths.append(sum(
+                            span.stop - span.start for span in reference.observation_slices
+                        ))
+                    elif reference.excluded_fields:
+                        widths.append("obs_except.shape")
+                    else:
+                        widths.append(_input_width(endpoint, source, reference.feature_slice))
                 merged: Width = widths[0]
                 if len(widths) > 1:
                     merged = " + ".join(map(str, widths))
@@ -266,7 +273,11 @@ class _MermaidGraph:
                     if unsupported:
                         raise ValueError(f"Unsupported sequential parameters: {', '.join(unsupported)}.")
                     incoming = _Endpoint(f"{node}_input", merged)
-                    nested_fields = fields if sources == [root] and references[0].feature_slice is None else {}
+                    nested_fields = fields if (
+                        sources == [root]
+                        and references[0].feature_slice is None
+                        and not references[0].excluded_fields
+                    ) else {}
                     nested = child if isinstance(child, ConfigurableNetwork) else None
                     previous = self._add_network(
                         config.get("modules"), node, title, incoming,
@@ -274,7 +285,9 @@ class _MermaidGraph:
                     )
                 else:
                     if resolved_width is None:
-                        params = _dimension_parameters(config, local_variables)
+                        params = _dimension_parameters(
+                            config, {**local_variables, "input.shape": merged},
+                        )
                         width, details = _layer_width(kind, params, widths, merged)
                     else:
                         width = resolved_width
@@ -292,7 +305,13 @@ class _MermaidGraph:
                     self.lines.append(f"        {target} --> {incoming.id}")
                 for position, (source, reference, width) in enumerate(zip(sources, references, widths)):
                     origin = source.id
-                    if reference.feature_slice is not None:
+                    if reference.excluded_fields:
+                        fields_label = ", ".join(reference.excluded_fields)
+                        label = f"obs_except({fields_label})"
+                        split_id = self._split(source, label, width, lane)
+                        origin = f"{node}_slice_{position}"
+                        self.lines.append(f"        {split_id} --> {_data_node(origin, label, width)}")
+                    elif reference.feature_slice is not None:
                         start, stop = reference.feature_slice.start, reference.feature_slice.stop
                         split_id = self._split(source, f"{start}:{stop}", width, lane)
                         origin = f"{node}_slice_{position}"

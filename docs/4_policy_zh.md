@@ -52,8 +52,11 @@ critic:
 - `obs`：全部 observation；
 - `obs[0:12]`：按索引切片；
 - `obs.<term>` 或 `obs.<term>[start:stop]`：按 observation term 取值；
+- `{obs_except: [obs.<term_a>, obs.<term_b>]}`：保留原始观测顺序，跳过列出的 term；
 - 已命名的前序模块，或其 `[start:stop]` 切片；
 - 多个输入会在最后一维拼接。
+
+模块参数可以用 `input.shape` 引用当前模块的输入宽度。比如 `inputs: [terrain_features, {obs_except: [obs.foot_terrain_scan_heights, obs.foot_terrain_scan_valid]}]` 将地形特征放在前面，再拼接剩余观测，线性层可用 `in_features: input.shape` 自动匹配输入宽度。
 
 已注册模块：
 

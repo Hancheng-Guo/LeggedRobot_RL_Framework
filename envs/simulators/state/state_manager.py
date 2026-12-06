@@ -1,12 +1,13 @@
 import torch
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from typing import Any
 
 from . import SimulatorState
 from .terms import BaseSimulatorStateTerm, get_simulator_state_term_class
 from ..utils import ModelContext
+from ...reset import ResetRollbackError
 from utils import CheckpointStateManager, RuntimeContext
 
 
@@ -53,24 +54,28 @@ class SimulatorStateManager(CheckpointStateManager):
     ) -> None:
 
         self.num_envs = num_envs
+        self._closed = False
         self.terms: dict[str, BaseSimulatorStateTerm] = {}
-        self._build_terms(context, model_context, terms, **term_dependencies)
-        self._timed_terms = [
-            (term, term.frame_buffer) for term in self.terms.values()
-            if term.frame_buffer is not None
-        ]
-        self.model_context = replace(
-            model_context,
-            state_term_output_shapes={
-                name: dict(term.output_shapes)
-                for name, term in self.terms.items()
-            },
-            state_term_output_metadata={
-                name: metadata
-                for name, term in self.terms.items()
-                if (metadata := term.output_metadata())
-            },
-        )
+        with ExitStack() as cleanup:
+            cleanup.callback(self.close)
+            self._build_terms(context, model_context, terms, **term_dependencies)
+            self._timed_terms = [
+                (term, term.frame_buffer) for term in self.terms.values()
+                if term.frame_buffer is not None
+            ]
+            self.model_context = replace(
+                model_context,
+                state_term_output_shapes={
+                    name: dict(term.output_shapes)
+                    for name, term in self.terms.items()
+                },
+                state_term_output_metadata={
+                    name: metadata
+                    for name, term in self.terms.items()
+                    if (metadata := term.output_metadata())
+                },
+            )
+            cleanup.pop_all()
 
 
     def _build_terms(
@@ -86,6 +91,7 @@ class SimulatorStateManager(CheckpointStateManager):
                 name, context=context, model_context=model_context,
                 **params, **term_dependencies,
             )
+            self.terms[name] = term
             duplicates = output_names & term.output_shapes.keys()
             if duplicates:
                 raise ValueError(
@@ -93,12 +99,25 @@ class SimulatorStateManager(CheckpointStateManager):
                     f"duplicate fields {sorted(duplicates)}."
                 )
             output_names.update(term.output_shapes)
-            self.terms[name] = term
 
 
     @property
     def has_timed_terms(self) -> bool:
         return bool(self._timed_terms)
+
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        with ExitStack() as cleanup:
+            for term in self.terms.values():
+                cleanup.callback(term.close)
+
+
+    def _require_active(self) -> None:
+        if self._closed:
+            raise RuntimeError("The simulator state manager is closed.")
 
 
     def physics_batches(
@@ -107,6 +126,7 @@ class SimulatorStateManager(CheckpointStateManager):
     ) -> Iterator[int]:
         """Advance physics up to each sensor deadline before taking its measurement."""
 
+        self._require_active()
         while steps:
             batch = min(
                 (buffer.steps_until_capture for _, buffer in self._timed_terms),
@@ -114,6 +134,7 @@ class SimulatorStateManager(CheckpointStateManager):
             )
             batch = min(batch, steps)
             yield batch
+            self._require_active()
             steps -= batch
             for term, buffer in self._timed_terms:
                 if buffer.advance(batch):
@@ -124,6 +145,7 @@ class SimulatorStateManager(CheckpointStateManager):
         self,
         env_ids: torch.Tensor | None,
     ) -> None:
+        self._require_active()
         for _, buffer in self._timed_terms:
             buffer.clear(env_ids)
 
@@ -135,6 +157,7 @@ class SimulatorStateManager(CheckpointStateManager):
     ) -> Iterator[None]:
         """Retain only the rows that may change during this reset."""
 
+        self._require_active()
         rows = slice(None) if env_ids is None else env_ids
         snapshots = [
             (value, value[rows].clone())
@@ -143,9 +166,17 @@ class SimulatorStateManager(CheckpointStateManager):
         ]
         try:
             yield
-        except Exception:
+        except BaseException as error:
+            failures = []
             for value, saved in snapshots:
-                value[rows] = saved
+                try:
+                    value[rows] = saved
+                except BaseException as rollback_error:
+                    failures.append(rollback_error)
+            if failures:
+                raise ResetRollbackError(
+                    "Sensor reset rollback failed", [error, *failures]
+                )
             raise
 
 
@@ -154,6 +185,7 @@ class SimulatorStateManager(CheckpointStateManager):
         env_ids: torch.Tensor | None,
         **state_fields: torch.Tensor,
     ) -> SimulatorState:
+        self._require_active()
         state = SimulatorState(**state_fields)
         term_values: dict[str, torch.Tensor | None] = {}
         for term in self.terms.values():

@@ -6,10 +6,9 @@ from typing import Any
 
 from .terms.base import RandomizationBackend
 from .terms import BaseRandomizationTerm, get_randomization_class
-from envs.tasks.managers.curriculum import (
-    CurriculumSpaceConfig, CurriculumSpaceConfigs,
-)
-from envs.tasks.utils import StateManager
+from ....tasks.managers.curriculum import CurriculumSpaceConfig, CurriculumSpaceConfigs
+from ....tasks.utils import StateManager
+from ....reset import ResetRollbackError
 from utils import RuntimeContext
 
 
@@ -164,7 +163,7 @@ class RandomizationManager(StateManager):
         try:
             for term in self.terms.values():
                 term.before_simulator_reset(env_ids)
-        except Exception as error:
+        except BaseException as error:
             self._abort_after_error(env_ids, error)
             raise
 
@@ -179,7 +178,7 @@ class RandomizationManager(StateManager):
         try:
             for term in self.terms.values():
                 term.after_simulator_reset(env_ids)
-        except Exception as error:
+        except BaseException as error:
             self._abort_after_error(env_ids, error)
             raise
 
@@ -195,13 +194,15 @@ class RandomizationManager(StateManager):
     def _abort_after_error(
         self,
         env_ids: torch.Tensor | None,
-        error: Exception,
+        error: BaseException,
     ) -> None:
 
         try:
             self.abort_simulator_reset(env_ids)
-        except Exception as rollback_error:
-            raise ExceptionGroup("Randomization reset and rollback failed", [error, rollback_error]) from error
+        except BaseException as rollback_error:
+            raise ResetRollbackError(
+                "Randomization reset and rollback failed", [error, rollback_error]
+            )
 
 
     def abort_simulator_reset(
@@ -209,11 +210,14 @@ class RandomizationManager(StateManager):
         env_ids: torch.Tensor | None = None,
     ) -> None:
 
+        if not self._bound:
+            return
         failures = []
         for term in reversed(self.terms.values()):
             try:
                 term.abort_simulator_reset(env_ids)
-            except Exception as error:
+            except BaseException as error:
                 failures.append(error)
         if failures:
-            raise ExceptionGroup("Randomization rollback failed", failures)
+            self._bound = False
+            raise BaseExceptionGroup("Randomization rollback failed", failures)

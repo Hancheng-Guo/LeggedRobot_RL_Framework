@@ -586,13 +586,12 @@ def test_mujoco_step_uses_native_nstep(runtime_context, monkeypatch):
 
     try:
         simulator.step(torch.zeros(2, simulator.model_context.nu))
+        assert calls == [
+            (simulator.models[0], simulator.datas[0], 7),
+            (simulator.models[1], simulator.datas[1], 7),
+        ]
     finally:
         simulator.close()
-
-    assert calls == [
-        (simulator.models[0], simulator.datas[0], 7),
-        (simulator.models[1], simulator.datas[1], 7),
-    ]
 
 
 def test_mujoco_step_reuses_persistent_executor(runtime_context):
@@ -730,3 +729,118 @@ def test_native_floor_rays_filter_shared_groups_and_preserve_scene():
     torch.testing.assert_close(distance.flatten(), torch.tensor([1., .8, torch.nan, 0.]), equal_nan=True)
     assert ground.flatten().tolist() == [True, True, False, True]
     np.testing.assert_array_equal(model.geom_group, groups)
+
+
+def test_scan_scene_releases_after_failed_rebuild_and_close(runtime_context):
+    root = Path(__file__).parents[1]
+    component = Component(None, None, None, None, None, None)
+    go1 = load_yaml(root / "configs/simulators/mujoco_unitree_go1_rgb_array.yaml")
+    anymal = load_yaml(root / "configs/simulators/mujoco_anymal_c_rgb_array.yaml")
+    mounts = ("scan_rf", "scan_lf", "scan_rh", "scan_lh")
+    simulator = MujocoSimulator(runtime_context)
+    origins = torch.tensor([[[1., 0., 1.]]])
+    directions = torch.tensor([[[[0., 0., -1.]]]])
+
+    def configure(config, names):
+        simulator.config_update(
+            component, num_envs=1, **config,
+            simulator_state_manager_config={"terms": {"foot_terrain_scan": {
+                "mount_names": names, "reference_height": .5,
+            }}},
+        )
+
+    def assert_inactive():
+        assert simulator.models == simulator.datas == []
+        assert not hasattr(simulator, "simulator_state_manager")
+        for operation in (
+            simulator.get_state, simulator.get_scan_pose, simulator.render, simulator.reset,
+            lambda: simulator.query_ground_rays(origins, directions, 2., None),
+        ):
+            with pytest.raises(RuntimeError, match="no active scene"):
+                operation()
+        assert simulator._ray_query is None
+
+    try:
+        configure(go1, mounts)
+        simulator.reset()
+        previous_state = simulator.get_state().clone()
+        previous_scan = simulator.simulator_state_manager.terms["foot_terrain_scan"]
+        with pytest.raises(KeyError, match="invalid_mount"):
+            configure(anymal, ("invalid_mount", *mounts[1:]))
+        assert_inactive()
+        configure(anymal, mounts)
+        simulator.reset()
+        with pytest.raises(RuntimeError, match="foot terrain scan is closed"):
+            previous_scan.compute(previous_state, None)
+        heights = simulator.get_state().foot_terrain_scan_heights
+        assert heights is not None and heights.shape == (1, 4, 61)
+        simulator.close()
+        simulator.close()
+        assert_inactive()
+    finally:
+        simulator.close()
+
+
+@pytest.mark.parametrize("failing_resource", ["viewer", "state manager"])
+def test_mujoco_close_releases_scene_even_if_cleanup_fails(runtime_context, monkeypatch, failing_resource):
+    from types import SimpleNamespace
+
+    simulator = _configure_go1_simulator(runtime_context)
+    closed = []
+    manager = simulator.simulator_state_manager
+    close_manager = manager.close
+
+    def close_viewer():
+        assert simulator.models and simulator.datas
+        with pytest.raises(RuntimeError, match="no active scene"):
+            simulator.get_scan_pose()
+        closed.append("viewer")
+        if failing_resource == "viewer":
+            raise RuntimeError("viewer close failed")
+
+    def close_state_manager():
+        assert simulator.models and simulator.datas
+        close_manager()
+        closed.append("state manager")
+        if failing_resource == "state manager":
+            raise RuntimeError("state manager close failed")
+
+    monkeypatch.setattr(simulator, "viewer", SimpleNamespace(close=close_viewer))
+    monkeypatch.setattr(simulator, "renderer", SimpleNamespace(close=lambda: closed.append("renderer")))
+    monkeypatch.setattr(manager, "close", close_state_manager)
+    with pytest.raises(RuntimeError, match=f"{failing_resource} close failed"):
+        simulator.close()
+    simulator.close()
+    assert closed == ["viewer", "renderer", "state manager"]
+    assert not simulator.models and not simulator.datas
+
+def test_interrupted_timed_scan_closes_partially_stepped_mujoco_scene(runtime_context, monkeypatch):
+    config = load_yaml(Path(__file__).parents[1] / "configs/simulators/mujoco_unitree_go1_rgb_array.yaml")
+    simulator = MujocoSimulator(runtime_context)
+    simulator.config_update(
+        Component(None, None, None, None, None, None), num_envs=1, **config,
+        simulator_state_manager_config={"terms": {"foot_terrain_scan": {
+            "mount_names": ["scan_rf", "scan_lf", "scan_rh", "scan_lh"],
+            "reference_height": .3,
+            "timing": {"sample_dt": .004},
+        }}},
+    )
+    try:
+        control = torch.zeros(1, simulator.model_context.nu)
+        scan = simulator.simulator_state_manager.terms["foot_terrain_scan"]
+        data = simulator.datas[0]
+
+        def fail_capture():
+            assert 0 < data.time < simulator.control_dt
+            raise RuntimeError("scan interrupted control step")
+
+        with pytest.raises(ValueError, match="Action must have shape"):
+            simulator.step(control[0])
+        monkeypatch.setattr(scan, "capture_frame", fail_capture)
+        with pytest.raises(RuntimeError, match="scan interrupted control step"):
+            simulator.step(control)
+        with pytest.raises(RuntimeError, match="no active scene"):
+            simulator.step(control)
+        assert not simulator.datas
+    finally:
+        simulator.close()

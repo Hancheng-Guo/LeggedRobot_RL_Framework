@@ -172,6 +172,7 @@ def test_registered_term_supplies_its_own_state_fields(runtime_context, model_co
     )
 
     simulator = object()
+    closed = []
 
     @register_simulator_state_term
     class BaseHeightProbe(BaseSimulatorStateTerm):
@@ -183,6 +184,9 @@ def test_registered_term_supplies_its_own_state_fields(runtime_context, model_co
 
         def compute(self, state, env_ids):
             return {"height": state.qpos[:, 2:3], "unobserved_height": None}
+
+        def close(self):
+            closed.append(self.name)
 
     SimulatorStateManager.validate_config(
         unavailable_capabilities={GROUND_RAY_QUERY: "Ground ray queries unavailable."},
@@ -216,6 +220,29 @@ def test_registered_term_supplies_its_own_state_fields(runtime_context, model_co
             2, runtime_context, _model(model_context),
             terms={"base_height_probe": {}, "other_height_probe": {}}, simulator=simulator,
         )
+    assert closed == ["other_height_probe", "base_height_probe"]
+    manager.close()
+    manager.close()
+    assert closed == ["other_height_probe", "base_height_probe", "base_height_probe"]
+
+
+def test_state_manager_closes_term_if_output_validation_fails(runtime_context, model_context, monkeypatch):
+    monkeypatch.setattr(
+        registry, "SIMULATOR_STATE_TERM_CLASSES", dict(registry.SIMULATOR_STATE_TERM_CLASSES),
+    )
+    closed = []
+
+    @register_simulator_state_term
+    class MissingOutputShapes(BaseSimulatorStateTerm):
+        def compute(self, state, env_ids):
+            pytest.fail("An invalid term cannot be used to compute state")
+
+        def close(self):
+            closed.append(self.name)
+
+    with pytest.raises(AttributeError, match="output_shapes"):
+        SimulatorStateManager(2, runtime_context, _model(model_context), terms={"missing_output_shapes": {}})
+    assert closed == ["missing_output_shapes"]
 
 
 def test_plane_ray_query_includes_endpoints_and_rejects_parallel_rays():

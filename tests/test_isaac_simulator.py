@@ -206,17 +206,67 @@ def test_isaac_state_manager_configuration_can_change_without_restarting_backend
         assert not simulator.model_context.state_term_output_shapes
         simulator.config_update(
             component=_component(),
-            simulator_state_manager_config={"terms": {"foot_terrain_scan": {"layers": 0, "mount_names": ["right", "left"], "reference_height": .5}}},
+            simulator_state_manager_config={"terms": {"foot_terrain_scan": {
+                "layers": 0, "mount_names": ["right", "left"], "reference_height": .5,
+                "timing": {"sample_dt": .002},
+            }}},
         )
         enabled_manager = simulator.simulator_state_manager
         assert enabled_manager is not initial_manager
         assert simulator.model_context.state_term_output_shapes["foot_terrain_scan"]["foot_terrain_scan_heights"] == (2, 1)
         simulator.config_update(component=_component(), num_envs=2)
         assert simulator.simulator_state_manager is enabled_manager
+        previous_scan = enabled_manager.terms["foot_terrain_scan"]
+        batches = enabled_manager.physics_batches(2)
+        assert next(batches) == 1
         simulator.config_update(component=_component(), simulator_state_manager_config={})
+        with pytest.raises(RuntimeError, match="state manager is closed"):
+            next(batches)
+        with pytest.raises(RuntimeError, match="foot terrain scan is closed"):
+            previous_scan.capture_frame()
         assert not simulator.model_context.state_term_output_shapes
         assert not simulator.get_state().term_values
         assert simulator._require_backend() is backend and not backend.closed
+    finally:
+        simulator.close()
+
+
+def test_isaac_cleans_up_candidate_if_old_state_manager_cannot_close(
+    tmp_path, runtime_context, monkeypatch,
+):
+    from envs.simulators.state.terms.foot_terrain_scan import FootTerrainScan
+
+    simulator, backend = _configure(tmp_path, runtime_context)
+    old_manager = simulator.simulator_state_manager
+    close_old_manager = old_manager.close
+    close_scan = FootTerrainScan.close
+    calls = []
+
+    def fail_old_manager_close():
+        close_old_manager()
+        calls.append("old manager")
+        raise RuntimeError("old state manager cleanup failed")
+
+    def close_candidate_scan(scan):
+        assert not backend.closed
+        close_scan(scan)
+        calls.append("candidate scan")
+
+    monkeypatch.setattr(old_manager, "close", fail_old_manager_close)
+    monkeypatch.setattr(FootTerrainScan, "close", close_candidate_scan)
+    try:
+        with pytest.raises(RuntimeError, match="old state manager cleanup failed"):
+            simulator.config_update(
+                component=_component(),
+                simulator_state_manager_config={"terms": {"foot_terrain_scan": {
+                    "layers": 0, "mount_names": ["right", "left"], "reference_height": .5,
+                }}},
+            )
+        assert calls == ["old manager", "candidate scan"]
+        assert backend.closed
+        assert not hasattr(simulator, "simulator_state_manager")
+        with pytest.raises(RuntimeError, match="backend has not been configured"):
+            simulator.get_state()
     finally:
         simulator.close()
 
@@ -508,3 +558,113 @@ def test_isaac_sim_validates_action_shape(
 
     with pytest.raises(ValueError, match="Action must have shape"):
         simulator.step(torch.zeros(2, 3))
+
+
+def test_close_failure_detaches_backend_before_scan_can_reuse_it(tmp_path, runtime_context, monkeypatch):
+    simulator, backend = _configure(tmp_path, runtime_context)
+
+    def failed_close():
+        assert simulator._backend is None
+        raise RuntimeError("cleanup failed")
+
+    monkeypatch.setattr(backend, "close", failed_close)
+    with pytest.raises(RuntimeError, match="cleanup failed"):
+        simulator.close()
+    for read in (simulator.get_scan_pose, simulator.get_state, simulator.render):
+        with pytest.raises(RuntimeError, match="backend has not been configured"):
+            read()
+    simulator.terminate_playback()
+    simulator.close()
+
+
+def test_failed_scan_configuration_closes_new_backend(tmp_path, runtime_context, monkeypatch):
+    backend = FakeIsaacBackend(runtime_context)
+    simulator = IsaacSimSimulator(runtime_context, backend_factory=lambda _: backend)
+    model = tmp_path / "robot.urdf"
+    model.write_text("<robot name='test'/>", encoding="utf-8")
+
+    def invalid_scan(_config):
+        raise ValueError("invalid scan mount")
+
+    monkeypatch.setattr(simulator, "_build_simulator_state_manager", invalid_scan)
+    with pytest.raises(ValueError, match="invalid scan mount"):
+        simulator.config_update(
+            _component(), num_envs=2, model_path=model, sim_dt=.002, frame_skip=10,
+        )
+    assert backend.closed
+    assert simulator._backend is None
+
+
+def test_failed_friction_transition_detaches_isaac_backend(tmp_path, runtime_context, monkeypatch):
+    simulator, backend = _configure(tmp_path, runtime_context)
+
+    class BrokenFriction:
+        def prepare_friction(self):
+            raise RuntimeError("physics restart failed")
+
+    monkeypatch.setattr(simulator, "_require_friction_backend", BrokenFriction)
+    with pytest.raises(RuntimeError, match="physics restart failed"):
+        simulator.config_update(_component(), friction_enabled=True)
+    assert backend.closed
+    assert simulator._backend is None
+
+
+def test_invalid_scan_update_only_closes_isaac_if_friction_changed(tmp_path, runtime_context, monkeypatch):
+    simulator, backend = _configure(tmp_path, runtime_context)
+    old_manager = simulator.simulator_state_manager
+    calls = []
+
+    class Friction:
+        def prepare_friction(self):
+            calls.append("friction prepared")
+
+    monkeypatch.setattr(simulator, "_require_friction_backend", Friction)
+    invalid_scan = {"terms": {"foot_terrain_scan": {
+        "layers": 0, "mount_names": ["right"], "reference_height": .5,
+    }}}
+    try:
+        with pytest.raises(ValueError, match="one unique mount per foot"):
+            simulator.config_update(_component(), simulator_state_manager_config=invalid_scan)
+        assert simulator.simulator_state_manager is old_manager
+        assert not backend.closed
+
+        with pytest.raises(ValueError, match="one unique mount per foot"):
+            simulator.config_update(
+                _component(), friction_enabled=True, simulator_state_manager_config=invalid_scan,
+            )
+        assert calls == ["friction prepared"]
+        assert backend.closed
+        assert simulator._backend is None
+    finally:
+        simulator.close()
+
+
+def test_interrupted_timed_scan_closes_partially_stepped_isaac_scene(tmp_path, runtime_context, monkeypatch):
+    simulator, backend = _configure(tmp_path, runtime_context)
+    simulator.config_update(
+        component=_component(),
+        simulator_state_manager_config={"terms": {"foot_terrain_scan": {
+            "layers": 0, "mount_names": ["right", "left"], "reference_height": .5,
+            "timing": {"sample_dt": .002},
+        }}},
+    )
+    scan = simulator.simulator_state_manager.terms["foot_terrain_scan"]
+
+    def fail_capture():
+        raise RuntimeError("scan interrupted control step")
+
+    def step_to_first_capture(action, frame_skip, *, batches):
+        assert next(batches) < frame_skip
+        next(batches)
+
+    monkeypatch.setattr(scan, "capture_frame", fail_capture)
+    monkeypatch.setattr(backend, "step", step_to_first_capture)
+    control = torch.zeros(2, simulator.model_context.nu)
+
+    with pytest.raises(ValueError, match="Action must have shape"):
+        simulator.step(control[0])
+    with pytest.raises(RuntimeError, match="scan interrupted control step"):
+        simulator.step(control)
+    assert backend.closed
+    with pytest.raises(RuntimeError, match="backend has not been configured"):
+        simulator.step(control)

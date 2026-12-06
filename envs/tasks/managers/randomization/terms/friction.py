@@ -8,11 +8,12 @@ from typing import Any
 
 from .base import BaseRandomizationTerm, RandomizationBackend
 from .registry import register_randomization
-from envs.simulators.friction import FrictionBackend
-from envs.tasks.managers.curriculum import (
+from .....simulators.friction import FrictionBackend
+from .....tasks.managers.curriculum import (
     CurriculumSpaceConfig, CurriculumSpaceConfigs, CurriculumTermProvider,
     DiscreteDimensionConfig, resolve_curriculum_samplers,
 )
+from .....reset import ResetRollbackError
 from utils import RuntimeContext
 
 
@@ -258,13 +259,14 @@ class FrictionRandomizationTerm(BaseRandomizationTerm):
         self._pending = _PendingFrictionReset(selected, factors, advances, snapshot)
         try:
             self._backend.apply_friction(selected, factors)
-        except Exception as error:
+        except BaseException as error:
             try:
                 self.abort_simulator_reset()
-            except Exception as restore_error:
-                raise ExceptionGroup(
+            except BaseException as restore_error:
+                self._pending = None
+                raise ResetRollbackError(
                     "Friction update and rollback failed", [error, restore_error]
-                ) from error
+                )
             raise
 
 
@@ -290,10 +292,11 @@ class FrictionRandomizationTerm(BaseRandomizationTerm):
         self,
         env_ids: torch.Tensor | None = None,
     ) -> None:
-        if self._pending is not None:
+        pending = self._pending
+        if pending is not None:
             assert self._backend is not None
-            self._backend.restore_friction(self._pending.snapshot)
-            self._pending = None
+            self._backend.restore_friction(pending.snapshot)
+        self._pending = None
 
 
     def _checkpoint_metadata(self) -> dict[str, Any]:

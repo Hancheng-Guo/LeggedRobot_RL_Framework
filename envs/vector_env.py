@@ -2,18 +2,22 @@ import torch
 import numpy as np
 from typing import Any
 from collections.abc import Mapping
+from contextlib import ExitStack
 from copy import deepcopy
 
 from .base import BaseEnv
-from envs.simulators import SIM_TYPE_MAP, BaseSimulator
-from envs.simulators.utils import ModelContext
-from envs.tasks import TASK_TYPE_MAP, BaseTaskLogic
-from envs.tasks.utils import TaskStepResult
+from .reset import ResetRollbackError
+from .simulators import SIM_TYPE_MAP, BaseSimulator
+from .simulators.utils import ModelContext
+from .tasks import TASK_TYPE_MAP, BaseTaskLogic
+from .tasks.utils import TaskStepResult
 from utils import Component, RuntimeContext, load_yaml, update_attributes
 
 
 _PLAYBACK_LOCAL_ATTRIBUTES = frozenset({
     "_playback_environment",
+    "close",
+    "config_update",
     "prepare_playback",
     "terminate_playback",
 })
@@ -83,23 +87,31 @@ class VectorEnv(BaseEnv):
         max_episode_steps: int | None = None,
     ) -> None:
 
-        update_attributes(
-            self,
-            num_envs=num_envs,
-            max_episode_steps=max_episode_steps,
-        )
-        self._prepare_task(component=component)
-        self._build_simulator(component=component)
-        self.current_episode_steps = torch.zeros(
-            self.num_envs,
-            dtype=torch.long,
-            device=self.context.device,
-        )
-        model_context = self.simulator.model_context
-        self._build_task(
-            component=component,
-            model_context=model_context,
-        )
+        if self._playback_environment is not None:
+            raise RuntimeError(
+                "Cannot reconfigure the environment during playback."
+            )
+
+        with ExitStack() as cleanup:
+            cleanup.callback(self.close)
+            update_attributes(
+                self,
+                num_envs=num_envs,
+                max_episode_steps=max_episode_steps,
+            )
+            self._prepare_task(component=component)
+            self._build_simulator(component=component)
+            self.current_episode_steps = torch.zeros(
+                self.num_envs,
+                dtype=torch.long,
+                device=self.context.device,
+            )
+            self._build_task(
+                component=component,
+                model_context=self.simulator.model_context,
+            )
+            cleanup.pop_all()
+
         previous = self._component
         self._component = component if previous is None else Component(
             runner=component.runner or previous.runner,
@@ -169,13 +181,15 @@ class VectorEnv(BaseEnv):
 
 
     def terminate_playback(self) -> None:
-        try:
-            self.simulator.terminate_playback()
-        finally:
-            temporary = self._playback_environment
-            self._playback_environment = None
+        temporary = self._playback_environment
+        self._playback_environment = None
+        with ExitStack() as cleanup:
             if temporary is not None:
-                temporary.close()
+                cleanup.callback(temporary.close)
+            environment = self if temporary is None else temporary
+            simulator = getattr(environment, "simulator", None)
+            if simulator is not None:
+                simulator.terminate_playback()
 
 
     def set_playback_command_source(
@@ -208,41 +222,48 @@ class VectorEnv(BaseEnv):
         self,
         component: Component
     ) -> None:
+
         requirements = self.task.get_simulator_requirements()
+        previous = getattr(self, "simulator", None)
+        simulator = previous
+        previous_requirement_keys = self._simulator_requirement_keys
+        sim_type = None
         sim_config = {}
-        if component.simulator is None:
-            if (
-                hasattr(self, "simulator") is False
-                or self.simulator is None
-            ):
-                raise RuntimeError(
-                    f"simulator instance is required."
-                )
-        else:
+
+        if component.simulator is not None:
             sim_type_name = component.simulator.type
             if sim_type_name not in SIM_TYPE_MAP:
-                raise ValueError(
-                    f"Invalid simulator type: {sim_type_name!r}. "
-                )
-            
+                raise ValueError(f"Invalid simulator type: {sim_type_name!r}.")
             sim_type = SIM_TYPE_MAP[sim_type_name]
             sim_config = load_yaml(component.simulator.config)
-            if (
-                hasattr(self, "simulator") is False
-                or not isinstance(self.simulator, sim_type)
-            ):
-                self.simulator = sim_type(context=self.context)
-                self._simulator_requirement_keys = set()
-        released = {key: None for key in self._simulator_requirement_keys
-                    if key not in requirements}
-        self.simulator.config_update(
-            component=component,
-            num_envs=self.num_envs,
-            **sim_config,
-            **released,
-            **requirements,
-        )
-        self._simulator_requirement_keys = set(requirements)
+
+        with ExitStack() as cleanup:
+            if sim_type is not None and not isinstance(simulator, sim_type):
+                if previous is not None:
+                    del self.simulator
+                    previous.close()
+                simulator = sim_type(context=self.context)
+                cleanup.callback(simulator.close)
+                previous_requirement_keys = set()
+            elif simulator is None:
+                raise RuntimeError("simulator instance is required.")
+
+            released = {
+                key: None for key in previous_requirement_keys
+                if key not in requirements
+            }
+            simulator.config_update(
+                component=component,
+                num_envs=self.num_envs,
+                **sim_config,
+                **released,
+                **requirements,
+            )
+            if simulator is not previous:
+                self.simulator = simulator
+            self._simulator_requirement_keys = set(requirements)
+            cleanup.pop_all()
+
 
     def _prepare_task(
         self,
@@ -328,33 +349,60 @@ class VectorEnv(BaseEnv):
         env_ids: torch.Tensor | None,
     ) -> torch.Tensor:
 
+        simulator = self._require_simulator()
+        try:
+            with simulator.state_reset_transaction(env_ids):
+                return self._reset_task_and_simulator(simulator, env_ids)
+        except ResetRollbackError as error:
+            # Some state may have been committed or restored only in part.
+            try:
+                self.close()
+            except BaseException as close_error:
+                raise BaseExceptionGroup(
+                    "Reset and scene cleanup failed", [error, close_error],
+                ) from error
+            raise
+
+
+    def _reset_task_and_simulator(
+        self,
+        simulator: BaseSimulator,
+        env_ids: torch.Tensor | None,
+    ) -> torch.Tensor:
+
         rows = slice(None) if env_ids is None else env_ids
         previous_steps = self.current_episode_steps[rows].clone()
-        with self.simulator.state_reset_transaction(env_ids):
+        committing = False
+        try:
+            self.task.before_simulator_reset(env_ids)
+            simulator.reset(env_ids)
+            self.task.after_simulator_reset(env_ids)
+            self.task.reset(env_ids)
+            self.current_episode_steps[rows] = 0
+            task_context = self.task.build_task_context(
+                state=simulator.get_state(env_ids),
+                episode_step=self.current_episode_steps[rows],
+                step_dt=simulator.control_dt,
+                env_ids=env_ids,
+            )
+            obs, _ = self.task.compute_observation(task_context, env_ids=env_ids)
+            committing = True
+            self.task.commit_simulator_reset(env_ids)
+        except BaseException as error:
+            self.current_episode_steps[rows] = previous_steps
             try:
-                self.task.before_simulator_reset(env_ids)
-                self.simulator.reset(env_ids)
-                self.task.after_simulator_reset(env_ids)
-                self.task.reset(env_ids)
-                self.current_episode_steps[rows] = 0
-                task_context = self.task.build_task_context(
-                    state=self.simulator.get_state(env_ids),
-                    episode_step=self.current_episode_steps[rows],
-                    step_dt=self.simulator.control_dt,
-                    env_ids=env_ids,
+                self.task.abort_simulator_reset(env_ids)
+            except BaseException as rollback_error:
+                raise ResetRollbackError(
+                    "Simulator reset and rollback failed",
+                    [error, rollback_error]
                 )
-                obs, _ = self.task.compute_observation(task_context, env_ids=env_ids)
-                self.task.commit_simulator_reset(env_ids)
-            except Exception as error:
-                self.current_episode_steps[rows] = previous_steps
-                try:
-                    self.task.abort_simulator_reset(env_ids)
-                except Exception as rollback_error:
-                    raise ExceptionGroup(
-                        "Simulator reset and rollback failed",
-                        [error, rollback_error]
-                    ) from error
-                raise
+            if committing:
+                raise ResetRollbackError(
+                    "Simulator reset commit did not finish",
+                    [error]
+                )
+            raise
         return obs
 
 
@@ -390,13 +438,20 @@ class VectorEnv(BaseEnv):
         torch.Tensor, torch.Tensor, dict[str, Any],
     ]:
 
+        simulator = self._require_simulator()
         pre_step_info = self.task.pre_step()
-
         control, action_info = self.task.process_action(action)
-        self.simulator.step(control)
-        self.current_episode_steps += 1
 
-        state = self.simulator.get_state()
+        # Stepping and collecting its state form one transition. Discard the
+        # scene if physics or a scanner fails before the state is available.
+        try:
+            simulator.step(control)
+            state = simulator.get_state()
+        except BaseException:
+            self.close()
+            raise
+
+        self.current_episode_steps += 1
         state_info = {
             f"state/{name}": value
             for name, value in state.as_dict().items()
@@ -404,12 +459,12 @@ class VectorEnv(BaseEnv):
         task_context = self.task.build_task_context(
             state=state,
             episode_step=self.current_episode_steps,
-            step_dt=self.simulator.control_dt,
+            step_dt=simulator.control_dt,
         ) # old_command, action, last_action
 
         self.task.update_task_state(task_context)
         reward, reward_info = self.task.compute_reward(task_context)
-        scaled_reward = reward * self.simulator.control_dt
+        scaled_reward = reward * simulator.control_dt
         terminated, terminated_info = self.task.check_terminated(task_context)
         truncated = (self.current_episode_steps >= self.max_episode_steps)
 
@@ -458,13 +513,27 @@ class VectorEnv(BaseEnv):
 
 
     def close(self) -> None:
-        
-        if self.simulator is not None:
-            self.simulator.close()
+        owned = object.__getattribute__(self, "__dict__")
+        simulator = owned.pop("simulator", None)
+        owned.pop("task", None)
+        with ExitStack() as cleanup:
+            if simulator is not None:
+                cleanup.callback(simulator.close)
+            if self._playback_environment is not None:
+                self.terminate_playback()
 
 
     def render(self) -> np.ndarray | None:
-        return self.simulator.render()
+        return self._require_simulator().render()
+
+
+    def _require_simulator(self) -> BaseSimulator:
+        simulator = getattr(self, "simulator", None)
+        if simulator is None:
+            raise RuntimeError(
+                "Configure the environment before using its simulator."
+            )
+        return simulator
 
 
     @property

@@ -14,7 +14,7 @@ from mujoco import viewer
 from dataclasses import dataclass, fields
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from typing import Any, Generic, TypeVar
 from copy import copy
 from functools import partial
@@ -30,7 +30,7 @@ from utils import Component, RuntimeContext, update_attributes
 
 
 BufferType = TypeVar("BufferType", np.ndarray, torch.Tensor)
-_TERRAIN_UNCHANGED = object()
+_TERRAIN_NOT_PROVIDED = object()
 
 
 @dataclass
@@ -110,6 +110,7 @@ class MujocoSimulator(BaseSimulator):
         self._state_staging_tensors: dict[int, torch.Tensor] = {}
         self._playback_render_mode: str | None = None
         self._playback_render_mode_changed = False
+        self._closing = False
 
 
     def config_update(
@@ -126,37 +127,41 @@ class MujocoSimulator(BaseSimulator):
         leg_joint_names: list[str] | tuple[str, ...] | None = None,
         foot_contact_force_threshold: float | None = None,
         reset_keyframe: str | None = None,
-        terrain_geometry: TerrainGeometry | None | object = _TERRAIN_UNCHANGED,
+        terrain_geometry: TerrainGeometry | None | object = _TERRAIN_NOT_PROVIDED,
         friction_enabled: bool | None = None,  # Unused by MuJoCo. Accepted for task compatibility.
         simulator_state_manager_config: Mapping[str, object] | None = None,
         playback_only_textures: bool | None = None,
     ) -> None:
 
+        if self._closing:
+            raise RuntimeError("Cannot configure MuJoCo while its scene is closing.")
         state_manager_config = self._get_simulator_state_manager_config(
             simulator_state_manager_config,
             replace_config=model_path is not None or component.simulator is not None,
         )
-        if terrain_geometry is not _TERRAIN_UNCHANGED:
-            if terrain_geometry is not None and not isinstance(terrain_geometry, TerrainGeometry):
-                raise TypeError("terrain_geometry must be a TerrainGeometry or None.")
-            self.terrain_geometry = terrain_geometry
-        elif model_path is not None:
-            self.terrain_geometry = None
+        if terrain_geometry is _TERRAIN_NOT_PROVIDED:
+            geometry = self.terrain_geometry if model_path is None else None
+        elif terrain_geometry is None or isinstance(terrain_geometry, TerrainGeometry):
+            geometry = terrain_geometry
+        else:
+            raise TypeError("terrain_geometry must be a TerrainGeometry or None.")
 
         if num_envs is not None and num_envs <= 0:
-            raise ValueError(
-                "'num_envs' should be a int greater than 0."
-            )
+            raise ValueError("'num_envs' should be a int greater than 0.")
         if step_workers is not None and step_workers <= 0:
             raise ValueError("'step_workers' must be greater than 0.")
-        if (
-            foot_contact_force_threshold is not None
-            and foot_contact_force_threshold < 0.0
-        ):
-            raise ValueError(
-                "'foot_contact_force_threshold' must be non-negative."
-            )
-        
+        if (foot_contact_force_threshold is not None and foot_contact_force_threshold < 0.0):
+            raise ValueError("'foot_contact_force_threshold' must be non-negative.")
+        if (playback_only_textures is not None and not isinstance(playback_only_textures, bool)):
+            raise TypeError("playback_only_textures must be a bool.")
+        if render_mode is not None and render_mode not in self.SUPPORTED_RENDER_MODES:
+            raise ValueError(f"Unsupported render mode: {render_mode!r}.")
+
+        # Native objects and state terms form one scene. A failed rebuild leaves
+        # this simulator unconfigured, and a later config_update can retry.
+        self.close()
+        self.terrain_geometry = geometry
+
         update_attributes(
             self,
             num_envs=num_envs,
@@ -165,36 +170,15 @@ class MujocoSimulator(BaseSimulator):
             frame_skip=frame_skip,
             step_workers=step_workers,
             foot_contact_force_threshold=foot_contact_force_threshold,
-            foot_geom_names=(
-                tuple(foot_geom_names)
-                if foot_geom_names is not None
-                else None
-            ),
-            floor_geom_names=(
-                tuple(floor_geom_names)
-                if floor_geom_names is not None
-                else None
-            ),
-            leg_joint_names=(
-                tuple(leg_joint_names)
-                if leg_joint_names is not None
-                else None
-            ),
+            foot_geom_names=(tuple(foot_geom_names) if foot_geom_names is not None else None),
+            floor_geom_names=(tuple(floor_geom_names) if floor_geom_names is not None else None),
+            leg_joint_names=(tuple(leg_joint_names) if leg_joint_names is not None else None),
         )
 
         if playback_only_textures is not None:
-            if not isinstance(playback_only_textures, bool):
-                raise TypeError("playback_only_textures must be a bool.")
             self.playback_only_textures = playback_only_textures
         elif model_path is not None:
             self.playback_only_textures = False
-
-        self._shutdown_step_executor()
-        if self.step_workers > 1:
-            self._step_executor = ThreadPoolExecutor(
-                max_workers=min(self.step_workers, self.num_envs),
-                thread_name_prefix="mujoco-step",
-            )
 
         # A simulator config that supplies a model path owns the complete reset
         # configuration. Incremental updates (for example, changing num_envs)
@@ -205,20 +189,25 @@ class MujocoSimulator(BaseSimulator):
             self.reset_keyframe = reset_keyframe
 
         if render_mode is not None:
-            if render_mode not in self.SUPPORTED_RENDER_MODES:
-                raise ValueError(f"Unsupported render mode: {render_mode!r}.")
             self.render_mode = render_mode
 
-        if self.viewer is not None:
-            self.viewer.close()
-            self.viewer = None
-        if self.renderer is not None:
-            self.renderer.close()
-            self.renderer = None
-            self._render_camera = None
+        with ExitStack() as cleanup:
+            cleanup.callback(self.close)
+            self._build_scene(state_manager_config)
+            cleanup.pop_all()
 
-        self._terrain_render_dirty = False
-        self._ray_query = None
+
+    def _build_scene(
+        self,
+        state_manager_config: dict[str, Any],
+    ) -> None:
+
+        if self.step_workers > 1:
+            self._step_executor = ThreadPoolExecutor(
+                max_workers=min(self.step_workers, self.num_envs),
+                thread_name_prefix="mujoco-step",
+            )
+
         textured_env = (
             self.playback_env_index if self.playback_only_textures
             else None
@@ -269,6 +258,7 @@ class MujocoSimulator(BaseSimulator):
 
 
     def get_scan_pose(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        self._require_scene()
         qpos = self._tensor(np.stack([data.qpos for data in self.datas]))
         foot_ids = self.model_context.foot_geom_ids.tolist()
         feet = self._tensor(np.stack([data.geom_xpos[foot_ids] for data in self.datas]))
@@ -284,6 +274,7 @@ class MujocoSimulator(BaseSimulator):
         names: tuple[str, ...],
     ) -> tuple[torch.Tensor, torch.Tensor]:
 
+        self._require_scene()
         model = self.models[0]
         positions, axes = [], []
         for name in names:
@@ -304,6 +295,7 @@ class MujocoSimulator(BaseSimulator):
 
 
     def _get_ray_query(self) -> MujocoRayQuery:
+        self._require_scene()
         if self._ray_query is None:
             self._ray_query = MujocoRayQuery(
                 models=self.models,
@@ -604,6 +596,7 @@ class MujocoSimulator(BaseSimulator):
 
 
     def prepare_friction(self) -> None:
+        self._require_scene()
         if self._baseline_sliding_friction:
             return
         floor_geom_ids = self.model_context.floor_geom_ids.tolist()
@@ -638,6 +631,7 @@ class MujocoSimulator(BaseSimulator):
         env_ids: Sequence[int],
     ) -> object:
 
+        self._require_scene()
         geom_ids = self._friction_geom_ids
         models = tuple(self.models[env_id] for env_id in env_ids)
         return _MujocoFrictionSnapshot(
@@ -658,6 +652,7 @@ class MujocoSimulator(BaseSimulator):
         factors: Sequence[float],
     ) -> None:
 
+        self._require_scene()
         if (
             len(env_ids) != len(factors)
             or any(not isfinite(factor) or factor < 0 for factor in factors)
@@ -680,6 +675,7 @@ class MujocoSimulator(BaseSimulator):
         snapshot: object,
     ) -> None:
 
+        self._require_scene()
         if not isinstance(snapshot, _MujocoFrictionSnapshot):
             raise TypeError("Invalid MuJoCo friction snapshot.")
         if any(
@@ -722,6 +718,7 @@ class MujocoSimulator(BaseSimulator):
     ) -> None:
 
         if self._terrain is None:
+            self._require_scene()
             raise ValueError("Configure terrain collision geometry before applying patches.")
         env_ids_list = self._validated_env_ids(env_ids_tensor)
         if len(env_ids_list) != len(patches):
@@ -741,17 +738,19 @@ class MujocoSimulator(BaseSimulator):
                     self._set_platforms(env_id, patch.extra_platform)
             self._terrain_changed(env_ids_list)
 
-        except Exception as error:
-            for env_id, heights, grid, platforms in zip(env_ids_list, old_heights, old_grids, old_platforms):
-                with self._viewer_lock(env_id):
-                    self.models[env_id].hfield_data[:] = heights
-                    self._set_platforms(env_id, platforms)
-                    self._terrain.grids[env_id] = grid
+        except BaseException as error:
             try:
+                for env_id, heights, grid, platforms in zip(
+                    env_ids_list, old_heights, old_grids, old_platforms
+                ):
+                    with self._viewer_lock(env_id):
+                        self.models[env_id].hfield_data[:] = heights
+                        self._set_platforms(env_id, platforms)
+                        self._terrain.grids[env_id] = grid
                 self._terrain_changed(env_ids_list)
-            except Exception as rollback_error:
-                raise ExceptionGroup(
-                    "Terrain application and visual rollback failed",
+            except BaseException as rollback_error:
+                raise BaseExceptionGroup(
+                    "Terrain application and local rollback failed",
                     [error, rollback_error]
                 ) from error
             raise
@@ -802,6 +801,7 @@ class MujocoSimulator(BaseSimulator):
 
     def restore_reset_state(self, state: object) -> None:
 
+        self._require_scene()
         if not isinstance(state, _MujocoResetSnapshot):
             raise TypeError("Invalid MuJoCo reset snapshot.")
         if any(
@@ -827,6 +827,7 @@ class MujocoSimulator(BaseSimulator):
 
     def get_terrain_spawn_geometry(self) -> TerrainSpawnGeometry:
 
+        self._require_scene()
         if self._terrain is None:
             raise ValueError("Terrain collision geometry is not configured.")
         model = self.models[0]
@@ -893,6 +894,7 @@ class MujocoSimulator(BaseSimulator):
         env_ids: torch.Tensor | None,
     ) -> list[int]:
 
+        self._require_scene()
         if env_ids is None:
             return list(range(self.num_envs))
         if env_ids.ndim != 1 or env_ids.dtype != torch.long:
@@ -912,6 +914,7 @@ class MujocoSimulator(BaseSimulator):
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
 
         if self._terrain is None:
+            self._require_scene()
             return None
         env_ids_list = self._validated_env_ids(env_ids)
         origin = self._tensor(self._terrain.origin[:2])
@@ -946,21 +949,29 @@ class MujocoSimulator(BaseSimulator):
         action: torch.Tensor,
     ) -> None:
         
-        assert self.models is not None
-        assert self.datas is not None
+        self._require_scene()
 
+        expected_shape = (self.num_envs, self.model_context.nu)
+        if tuple(action.shape) != expected_shape:
+            raise ValueError(
+                f"Action must have shape {expected_shape}, got {tuple(action.shape)}."
+            )
         action_np = action.detach().cpu().numpy()
 
-        for env_id, data in enumerate(self.datas):
-            data.ctrl[:] = action_np[env_id]
+        try:
+            for env_id, data in enumerate(self.datas):
+                data.ctrl[:] = action_np[env_id]
 
-        for steps in self.simulator_state_manager.physics_batches(self.frame_skip):
-            step_model = partial(self._step_model, steps=steps)
-            if self._step_executor is None:
-                for model, data in zip(self.models, self.datas):
-                    step_model(model, data)
-            else:
-                tuple(self._step_executor.map(step_model, self.models, self.datas))
+            for steps in self.simulator_state_manager.physics_batches(self.frame_skip):
+                step_model = partial(self._step_model, steps=steps)
+                if self._step_executor is None:
+                    for model, data in zip(self.models, self.datas):
+                        step_model(model, data)
+                else:
+                    tuple(self._step_executor.map(step_model, self.models, self.datas))
+        except BaseException:
+            self.close()
+            raise
 
 
     def _step_model(
@@ -977,6 +988,7 @@ class MujocoSimulator(BaseSimulator):
 
     def render(self) -> np.ndarray | None:
 
+        self._require_scene()
         if self.render_mode is None:
             return None
         if self.render_mode == "human":
@@ -991,6 +1003,7 @@ class MujocoSimulator(BaseSimulator):
         render_mode: str | None = None
     ) -> None:
 
+        self._require_scene()
         if render_mode is None:
             return
         if render_mode not in self.SUPPORTED_RENDER_MODES:
@@ -1057,24 +1070,54 @@ class MujocoSimulator(BaseSimulator):
 
     def close(self) -> None:
 
+        if self._closing:
+            return
+        self._closing = True
+
         self._ray_query = None
-        self._shutdown_step_executor()
+        self._terrain_render_dirty = False
+        viewer, self.viewer = self.viewer, None
+        renderer, self.renderer = self.renderer, None
+        self._render_camera = None
+        with ExitStack() as cleanup:
+            cleanup.callback(setattr, self, "_closing", False)
+            cleanup.callback(self._release_scene)
+            cleanup.callback(self._release_simulator_state_manager)
+            if renderer is not None:
+                cleanup.callback(renderer.close)
+            if viewer is not None:
+                cleanup.callback(viewer.close)
+            self._shutdown_step_executor()
+            self.terminate_playback()
 
-        if self.viewer is not None:
-            self.viewer.close()
-            self.viewer = None
 
-        if self.renderer is not None:
-            self.renderer.close()
-            self.renderer = None
-            self._render_camera = None
+    def _release_scene(self) -> None:
+        self.datas = []
+        self.models = []
+        self._terrain = None
+        self._friction_geom_ids = ()
+        self._baseline_sliding_friction = ()
+        self._full_state_numpy_buffers = None
+        self._full_state_tensor_buffers = None
+        self._reset_state_numpy_buffers = None
+        self._reset_state_tensor_buffers = None
+        self._state_staging_tensors.clear()
+        if hasattr(self, "model_context"):
+            del self.model_context
+
+
+    def _require_scene(self) -> None:
+        if self._closing or not self.models or not self.datas:
+            raise RuntimeError(
+                "MuJoCo simulator has no active scene. Configure it before use."
+            )
 
 
     def _shutdown_step_executor(self) -> None:
 
-        if self._step_executor is not None:
-            self._step_executor.shutdown(wait=True)
-            self._step_executor = None
+        executor, self._step_executor = self._step_executor, None
+        if executor is not None:
+            executor.shutdown(wait=True)
 
 
     def get_state(
@@ -1089,6 +1132,7 @@ class MujocoSimulator(BaseSimulator):
         updates its buffer; clone any state that must be retained beyond it.
         """
 
+        self._require_scene()
         if env_ids is None:
             datas = self.datas
             models = self.models

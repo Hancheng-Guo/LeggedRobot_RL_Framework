@@ -4,6 +4,7 @@ import torch
 import numpy as np
 from math import isfinite
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from pathlib import Path
 from typing import cast
 
@@ -157,19 +158,22 @@ class IsaacSimSimulator(BaseSimulator):
             and (num_envs is None or num_envs == self.num_envs)
         ):
             backend = self._require_backend()
-            if bool(friction_enabled) != self._friction_enabled:
-                if friction_enabled:
-                    self._require_friction_backend().prepare_friction()
-                else:
-                    disable_friction = getattr(backend, "disable_friction", None)
-                    if disable_friction is None:
-                        raise NotImplementedError(
-                            "This Isaac runtime cannot release friction materials."
-                        )
-                    disable_friction()
-                self._friction_enabled = bool(friction_enabled)
-            if simulator_state_manager_config is not None:
-                self._build_simulator_state_manager(state_manager_config)
+            with ExitStack() as cleanup:
+                if bool(friction_enabled) != self._friction_enabled:
+                    cleanup.callback(self.close)
+                    if friction_enabled:
+                        self._require_friction_backend().prepare_friction()
+                    else:
+                        disable_friction = getattr(backend, "disable_friction", None)
+                        if disable_friction is None:
+                            raise NotImplementedError(
+                                "This Isaac runtime cannot release friction materials."
+                            )
+                        disable_friction()
+                    self._friction_enabled = bool(friction_enabled)
+                if simulator_state_manager_config is not None:
+                    self._build_simulator_state_manager(state_manager_config)
+                cleanup.pop_all()
             return
 
         if self._backend is not None:
@@ -292,43 +296,43 @@ class IsaacSimSimulator(BaseSimulator):
             self._terrain_layout = self._parse_terrain_layout(terrain_atlas)
 
         self._validate_required_configuration()
-        # Backend rebuilding is disabled until same-process SimulationApp restart
-        # is verified with a fully configured Isaac environment.
-        # if self._backend is not None:
-        #     self._backend.close()
-        self._backend = self._backend_factory(self.context)
-        self._backend.configure(
-            num_envs=self.num_envs,
-            model_path=self.model_path.resolve(),
-            ros_package_paths=tuple(
-                {
-                    package_name: str(Path(package_path).resolve())
-                    for package_name, package_path in mapping.items()
-                }
-                for mapping in (ros_package_paths or ())
-            ),
-            sim_dt=self.sim_dt,
-            frame_skip=self.frame_skip,
-            render_mode=self.train_render_mode,
-            env_spacing=self.env_spacing,
-            robot_prim_path=self.robot_prim_path,
-            base_body_prim_path=self.base_body_prim_path,
-            foot_body_prim_paths=self.foot_body_prim_paths,
-            floor_prim_paths=self.floor_prim_paths,
-            foot_contact_force_threshold=self.foot_contact_force_threshold,
-            camera_prim_path=self.camera_prim_path,
-            camera_resolution=self.camera_resolution,
-            merge_fixed_joints=bool(merge_fixed_joints),
-            allow_self_collision=bool(allow_self_collision),
-            joint_stiffness=joint_stiffness,
-            joint_damping=joint_damping,
-            reset_state=self.reset_state,
-            terrain_geometry=terrain_geometry,
-            terrain_layout=self._terrain_layout,
-            **({"friction_enabled": True} if self._friction_enabled else {}),
-        )
-        self._build_model_context()
-        self._build_simulator_state_manager(state_manager_config)
+        backend = self._backend_factory(self.context)
+        self._backend = backend
+        with ExitStack() as cleanup:
+            cleanup.callback(self.close)
+            backend.configure(
+                num_envs=self.num_envs,
+                model_path=self.model_path.resolve(),
+                ros_package_paths=tuple(
+                    {
+                        package_name: str(Path(package_path).resolve())
+                        for package_name, package_path in mapping.items()
+                    }
+                    for mapping in (ros_package_paths or ())
+                ),
+                sim_dt=self.sim_dt,
+                frame_skip=self.frame_skip,
+                render_mode=self.train_render_mode,
+                env_spacing=self.env_spacing,
+                robot_prim_path=self.robot_prim_path,
+                base_body_prim_path=self.base_body_prim_path,
+                foot_body_prim_paths=self.foot_body_prim_paths,
+                floor_prim_paths=self.floor_prim_paths,
+                foot_contact_force_threshold=self.foot_contact_force_threshold,
+                camera_prim_path=self.camera_prim_path,
+                camera_resolution=self.camera_resolution,
+                merge_fixed_joints=bool(merge_fixed_joints),
+                allow_self_collision=bool(allow_self_collision),
+                joint_stiffness=joint_stiffness,
+                joint_damping=joint_damping,
+                reset_state=self.reset_state,
+                terrain_geometry=terrain_geometry,
+                terrain_layout=self._terrain_layout,
+                **({"friction_enabled": True} if self._friction_enabled else {}),
+            )
+            self._build_model_context()
+            self._build_simulator_state_manager(state_manager_config)
+            cleanup.pop_all()
 
 
     @staticmethod
@@ -722,25 +726,31 @@ class IsaacSimSimulator(BaseSimulator):
         self,
         action: torch.Tensor
     ) -> None:
+        backend = self._require_backend()
         expected_shape = (self.num_envs, self.model_context.nu)
         if tuple(action.shape) != expected_shape:
             raise ValueError(
                 f"Action must have shape {expected_shape}, got {tuple(action.shape)}."
             )
-        backend = self._require_backend()
-        if self.simulator_state_manager.has_timed_terms:
-            batches = self.simulator_state_manager.physics_batches(self.frame_skip)
-            backend.step(action, self.frame_skip, batches=batches)
-        else:
-            backend.step(action, self.frame_skip)
+        try:
+            if self.simulator_state_manager.has_timed_terms:
+                batches = self.simulator_state_manager.physics_batches(self.frame_skip)
+                backend.step(action, self.frame_skip, batches=batches)
+            else:
+                backend.step(action, self.frame_skip)
+        except BaseException:
+            self.close()
+            raise
 
 
     def get_state(
         self,
         env_ids: torch.Tensor | None = None,
     ) -> SimulatorState:
+        backend = self._require_backend()
         return self.simulator_state_manager.assemble(
-            env_ids, **self._require_backend().get_state(env_ids),
+            env_ids,
+            **backend.get_state(env_ids),
         )
 
 
@@ -762,8 +772,8 @@ class IsaacSimSimulator(BaseSimulator):
 
 
     def terminate_playback(self) -> None:
-        backend = self._require_backend()
-        backend.terminate_playback()
+        if self._backend is not None:
+            self._backend.terminate_playback()
 
 
     @property
@@ -777,9 +787,13 @@ class IsaacSimSimulator(BaseSimulator):
 
 
     def close(self) -> None:
-        if self._backend is not None:
-            self._backend.close()
-            self._backend = None
+        backend, self._backend = self._backend, None
+        if hasattr(self, "model_context"):
+            del self.model_context
+        with ExitStack() as cleanup:
+            if backend is not None:
+                cleanup.callback(backend.close)
+            self._release_simulator_state_manager()
 
 
     def _require_backend(self) -> IsaacSimBackend:

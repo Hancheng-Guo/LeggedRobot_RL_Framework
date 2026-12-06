@@ -4,6 +4,7 @@ import gc
 import logging
 import math
 import os
+import signal
 import sys
 import threading
 import torch
@@ -24,6 +25,8 @@ from utils import RuntimeContext, get_logger
 
 
 LOGGER = get_logger("isaac_sim")
+_KIT_OWNER_LOCK = threading.Lock()
+_kit_owner: object | None = None
 
 
 def _requires_windows_shutdown_workaround() -> bool:
@@ -121,6 +124,8 @@ class IsaacSimRuntime:
         self._kit_log_forwarding = threading.local()
         self._kit_log_levels: dict[int, int] = {}
         self._closed = False
+        self._kit_token = object()
+        self._kit_start_failed = False
         self._terrain: IsaacSimTerrain | None = None
         self._friction: IsaacSimFriction | None = None
         self._friction_requested = False
@@ -154,6 +159,9 @@ class IsaacSimRuntime:
         friction_enabled: bool = False,
     ) -> None:
 
+        if self._closed or self._app is not None:
+            raise RuntimeError("Isaac Sim runtime instances can only be configured once.")
+
         self.num_envs = int(num_envs)
         self.model_path = Path(model_path)
         self.sim_dt = float(sim_dt)
@@ -177,7 +185,14 @@ class IsaacSimRuntime:
         self.floor_prim_paths: tuple[str, ...]
         self.camera_prim_path: str | None = None
 
-        self._start_application()
+        self._claim_kit()
+        try:
+            self._start_application()
+        except BaseException:
+            if self._app is None and not self._kit_start_failed:
+                self._release_kit()
+            raise
+
         if terrain_geometry is not None:
             self._terrain = IsaacSimTerrain(
                 terrain_geometry,
@@ -207,6 +222,25 @@ class IsaacSimRuntime:
         if self._terrain is not None:
             self.reset(self._all_env_indices[:1])
             self._terrain_spawn_geometry = self._measure_spawn_geometry()
+
+
+    def _claim_kit(self) -> None:
+        global _kit_owner
+        with _KIT_OWNER_LOCK:
+            if _kit_owner is not None:
+                raise RuntimeError(
+                    "An Isaac Sim runtime already owns Kit in this process. "
+                    "Close it before configuring another runtime, or restart the "
+                    "process if Kit startup or shutdown failed."
+                )
+            _kit_owner = self._kit_token
+
+
+    def _release_kit(self) -> None:
+        global _kit_owner
+        with _KIT_OWNER_LOCK:
+            if _kit_owner is self._kit_token:
+                _kit_owner = None
 
 
     def _start_application(self) -> None:
@@ -260,17 +294,31 @@ class IsaacSimRuntime:
         try:
             with open(os.devnull, "w", encoding="utf-8") as output_sink:
                 with redirect_stdout(output_sink):
-                    self._app = SimulationApp(
-                        {
-                            "headless": headless,
-                            # Kit's quick-shutdown path can finalize Python-backed
-                            # extensions after their native state is already gone.
-                            # Use orderly extension teardown for this embedded app.
-                            "fast_shutdown": False,
-                            "extra_args": extra_args,
-                        },
-                        **launcher_kwargs,
-                    )
+                    previous_sigint = signal.getsignal(signal.SIGINT)
+                    try:
+                        self._app = SimulationApp(
+                            {
+                                "headless": headless,
+                                # Keep Python-backed extensions alive during Kit teardown.
+                                "fast_shutdown": False,
+                                "extra_args": extra_args,
+                            },
+                            **launcher_kwargs,
+                        )
+                    except BaseException:
+                        # The constructor can fail after starting the process-wide
+                        # app, before returning a handle we can close.
+                        self._kit_start_failed = True
+                        raise
+                    finally:
+                        # Kit's SIGINT handler shuts down plugins immediately.
+                        # Preserve the caller's handler so Python can unwind first.
+                        if (
+                            previous_sigint is not None
+                            and threading.current_thread() is threading.main_thread()
+                            and signal.getsignal(signal.SIGINT) != previous_sigint
+                        ):
+                            signal.signal(signal.SIGINT, previous_sigint)
         except BaseException:
             self._stop_log_bridge()
             raise
@@ -574,17 +622,21 @@ class IsaacSimRuntime:
             if self._camera is not None:
                 self._camera.destroy()
                 self._camera = None
-                self._app.update()
-                gc.collect()
+            # A previous attempt may have destroyed the camera but failed
+            # before Kit applied the pending render-product teardown.
+            self._app.update()
+            gc.collect()
             if self.camera_prim_path and not camera_prim_existed:
                 self._world.stage.RemovePrim(self.camera_prim_path)
             self.camera_prim_path = None
             self._camera_env_index = None
         finally:
-            settings = carb.settings.get_settings()
-            settings.set_bool("/physics/fabricUpdateTransformations", transformations)
-            settings.set_bool("/physics/fabricUpdateVelocities", velocities)
             self.render_mode = previous_mode
+            settings = carb.settings.get_settings()
+            try:
+                settings.set_bool("/physics/fabricUpdateTransformations", transformations)
+            finally:
+                settings.set_bool("/physics/fabricUpdateVelocities", velocities)
         self._playback_restore = None
         LOGGER.info("Restored Isaac training camera and Fabric settings after playback.")
 
@@ -951,6 +1003,8 @@ class IsaacSimRuntime:
 
 
     def get_scan_pose(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self._closed:
+            raise RuntimeError("Isaac Sim runtime is closed.")
         pos, quat = self._articulation.get_world_poses()
         bodies, _ = self._body_view.get_world_poses()
         feet = self._tensor(bodies).reshape(self.num_envs, -1, 3)[:, self._foot_body_ids]
@@ -993,6 +1047,9 @@ class IsaacSimRuntime:
         include_ground: bool,
         include_robot: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+
+        if self._closed:
+            raise RuntimeError("Isaac Sim runtime is closed.")
 
         from .isaac_sim_scene_rays import IsaacSceneRayQuery
 
@@ -1543,24 +1600,35 @@ class IsaacSimRuntime:
 
         if self._closed:
             return
-        self._scene_rays = None
-        failures: list[Exception] = []
+        self._closed = True
+        failures: list[BaseException] = []
 
         def attempt(operation: Any) -> None:
             try:
                 operation()
-            except Exception as error:
+            except BaseException as error:
                 failures.append(error)
+
+        if self._scene_rays is not None:
+            # Warp kernels borrow mesh IDs and can still be executing on a
+            # Torch CUDA stream when the last scene-query reference is dropped.
+            device = self._scene_rays.device
+            if device.type == "cuda":
+                attempt(lambda: torch.cuda.synchronize(device))
+            self._scene_rays = None
+        flush_camera = self._camera is not None or self._playback_restore is not None
+        self._playback_restore = None
 
         if self._camera is not None:
             attempt(self._camera.destroy)
             self._camera = None
+        if flush_camera:
             # Render-product and annotator destruction is applied through Kit's
             # update loop. Flush it while Replicator extensions are still alive,
             # then finalize Python wrappers before extension teardown begins.
             if self._app is not None:
                 attempt(self._app.update)
-            gc.collect()
+            attempt(gc.collect)
         if self._world is not None:
             attempt(self._world.stop)
             self._body_view = None
@@ -1575,7 +1643,7 @@ class IsaacSimRuntime:
             self._simulation_manager = None
             # Finalize the experimental views and their weak lifecycle
             # subscriptions while Kit and PhysX modules are still loaded.
-            gc.collect()
+            attempt(gc.collect)
         if self._app is not None:
             attempt(self._stop_log_bridge)
             if self._windows_shutdown_workaround:
@@ -1585,13 +1653,21 @@ class IsaacSimRuntime:
             # Camera render products have already been released, so there is no
             # Replicator work to drain. Avoid its update loop while retaining the
             # orderly Kit teardown selected by fast_shutdown=False.
-            attempt(lambda: self._app.close(wait_for_replicator=False))
+            try:
+                self._app.close(wait_for_replicator=False)
+            except BaseException as error:
+                # A failed Kit shutdown leaves process-wide native state in
+                # an unknown condition. Keep ownership until process exit.
+                failures.append(error)
+            else:
+                self._release_kit()
             self._app = None
-        self._closed = True
+        elif not self._kit_start_failed:
+            self._release_kit()
         if len(failures) == 1:
             raise failures[0]
         if failures:
-            raise ExceptionGroup(
+            raise BaseExceptionGroup(
                 "Multiple errors occurred while closing Isaac Sim.",
                 failures,
             )

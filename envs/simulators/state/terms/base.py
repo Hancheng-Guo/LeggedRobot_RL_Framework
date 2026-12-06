@@ -42,3 +42,8 @@ class BaseSimulatorStateTerm(CheckpointStateOwner, ABC):
     ) -> Mapping[str, torch.Tensor | None]:
         """Return values for fields declared in output_shapes."""
         raise NotImplementedError
+
+
+    def close(self) -> None:
+        """Release resources associated with the current simulator scene."""
+        pass

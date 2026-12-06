@@ -84,35 +84,38 @@ class OnPolicyRunner(BaseRunner):
         transition: Sequence[Mapping[str, Any]] | None = None,
     ) -> None:
 
-        previous_stage_index = self.stage_index
-        self.stage_index = stage_index
-        if previous_stage_index != stage_index:
-            self._pending_callback_states = None
-            self._environment_checkpoint_restored = False
-            self._checkpoint_callback_snapshot = None
-            self._checkpoint_environment_snapshot = None
-            self._pending_rng_state = None
-            self._checkpoint_rng_snapshot = None
-        if (
-            previous_stage_index != stage_index
-            and self._pending_checkpoint_payload is None
-        ):
-            self.current_iteration = -1
-        self._merge_component(component=component)
-        update_attributes(
-            self,
-            max_iterations=max_iterations,
-            rollout_length=rollout_length,
-        )
-        self._update_rollout_length_history_size(
-            rollout_length_history_size
-        )
-        if playback is not None:
-            self.tracking_specs = parse_tracking_specs(playback)
-        self._build_callbacks(callbacks=callbacks)
-        self._set_stage_transition(transition=transition)
-        self._build_environment(component=component)
-        self._build_algorithm(component=component)
+        with ExitStack() as cleanup:
+            cleanup.callback(self.close)
+            previous_stage_index = self.stage_index
+            self.stage_index = stage_index
+            if previous_stage_index != stage_index:
+                self._pending_callback_states = None
+                self._environment_checkpoint_restored = False
+                self._checkpoint_callback_snapshot = None
+                self._checkpoint_environment_snapshot = None
+                self._pending_rng_state = None
+                self._checkpoint_rng_snapshot = None
+            if (
+                previous_stage_index != stage_index
+                and self._pending_checkpoint_payload is None
+            ):
+                self.current_iteration = -1
+            self._merge_component(component=component)
+            update_attributes(
+                self,
+                max_iterations=max_iterations,
+                rollout_length=rollout_length,
+            )
+            self._update_rollout_length_history_size(
+                rollout_length_history_size
+            )
+            if playback is not None:
+                self.tracking_specs = parse_tracking_specs(playback)
+            self._build_callbacks(callbacks=callbacks)
+            self._set_stage_transition(transition=transition)
+            self._build_environment(component=component)
+            self._build_algorithm(component=component)
+            cleanup.pop_all()
 
 
     def _merge_component(
@@ -162,7 +165,6 @@ class OnPolicyRunner(BaseRunner):
             self._callback_configs = callbacks
 
         self._close_callbacks()
-        self.callbacks = []
 
         if callbacks is not None:
 
@@ -221,8 +223,11 @@ class OnPolicyRunner(BaseRunner):
 
 
     def _close_callbacks(self) -> None:
-        for callback in self.callbacks:
-            callback._on_close()
+        callbacks = self.callbacks
+        self.callbacks = []
+        with ExitStack() as cleanup:
+            for callback in reversed(callbacks):
+                cleanup.callback(callback._on_close)
 
 
     def _build_environment(
@@ -248,13 +253,9 @@ class OnPolicyRunner(BaseRunner):
             
             env_type = ENV_TYPE_MAP[env_type_name]
             env_config = load_yaml(component.environment.config)
-            if (
-                hasattr(self, "environment") is False
-                or not isinstance(self.environment, env_type)
-            ):
-                self.environment = env_type(
-                    context=self.context
-                )
+            if not isinstance(getattr(self, "environment", None), env_type):
+                self._close_environment()
+                self.environment = env_type(context=self.context)
             self.environment.config_update(
                 component=component,
                 **env_config
@@ -1001,15 +1002,24 @@ class OnPolicyRunner(BaseRunner):
         self._checkpoint_environment_snapshot = None
         self._pending_rng_state = None
         self._checkpoint_rng_snapshot = None
-        self._run_callbacks("_on_close")
+        with ExitStack() as cleanup:
+            cleanup.callback(self._close_algorithm)
+            cleanup.callback(self._close_environment)
+            self._close_callbacks()
 
+
+    def _close_environment(self) -> None:
         if hasattr(self, "environment"):
-            self.environment.close()
+            environment = self.environment
             del self.environment
+            environment.close()
 
+
+    def _close_algorithm(self) -> None:
         if hasattr(self, "algorithm"):
-            self.algorithm.close()
+            algorithm = self.algorithm
             del self.algorithm
+            algorithm.close()
 
 
     def save(

@@ -799,3 +799,41 @@ def test_replica_textures_preserve_playback_and_independent_physics(tmp_path):
         np.testing.assert_array_equal(model.geom_matid, models[1].geom_matid)
     models[0].geom_friction[0, 0] = 7
     assert all(model.geom_friction[0, 0] != 7 for model in models[1:])
+
+
+def test_failed_physical_terrain_rollback_never_reuses_pending_snapshot(
+    rollback_scenario, runtime_context, monkeypatch,
+):
+    from types import SimpleNamespace
+    from envs.reset import ResetRollbackError
+    from envs.tasks import BaseTaskLogic
+    from envs.tasks.managers.randomization import RandomizationManager
+
+    backend, term = rollback_scenario.simulator, rollback_scenario.term
+    manager = RandomizationManager(3, runtime_context)
+    manager.terms["terrain"] = term
+    manager.bind(backend)
+    env = VectorEnv(runtime_context)
+    env.simulator = backend
+    env.current_episode_steps = torch.zeros(3, dtype=torch.long)
+    env.task = cast(BaseTaskLogic, SimpleNamespace(
+        before_simulator_reset=manager.before_simulator_reset,
+        after_simulator_reset=manager.after_simulator_reset,
+        abort_simulator_reset=manager.abort_simulator_reset,
+    ))
+    restores = []
+
+    def fail_spawn(*args):
+        raise RuntimeError("spawn failed")
+
+    def fail_restore(snapshot):
+        restores.append(snapshot)
+        raise RuntimeError("restore failed")
+
+    monkeypatch.setattr(backend, "set_root_positions", fail_spawn)
+    monkeypatch.setattr(backend, "restore_reset_state", fail_restore)
+    with pytest.raises(ResetRollbackError, match="Terrain spawn and rollback failed"):
+        env.reset()
+    assert len(restores) == 1
+    assert term._pending is None
+    assert not backend.models and not hasattr(env, "simulator")

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+import signal
 import sys
 import threading
 from pathlib import Path
@@ -212,9 +213,14 @@ def test_start_application_disables_native_kit_console(
     launch_configs: list[dict[str, Any]] = []
     launch_options: list[dict[str, Any]] = []
     lifecycle: list[str] = []
+    previous_sigint = signal.getsignal(signal.SIGINT)
+
+    def kit_sigint_handler(signum, frame):
+        pytest.fail("Kit unexpectedly handles SIGINT after startup")
 
     class FakeSimulationApp:
         def __init__(self, config: dict[str, Any], **options: Any) -> None:
+            signal.signal(signal.SIGINT, kit_sigint_handler)
             lifecycle.append("application")
             print("native startup info")
             launch_configs.append(config)
@@ -233,7 +239,12 @@ def test_start_application_disables_native_kit_console(
     runtime.render_mode = None
     runtime._start_log_bridge = lambda: lifecycle.append("bridge")
 
-    runtime._start_application()
+    try:
+        runtime._start_application()
+        assert signal.getsignal(signal.SIGINT) == previous_sigint
+    finally:
+        if previous_sigint is not None:
+            signal.signal(signal.SIGINT, previous_sigint)
 
     expected_extra_args = [
         "--/app/enableStdoutOutput=false",
@@ -322,6 +333,7 @@ def test_start_application_stops_log_bridge_after_startup_failure(
     with pytest.raises(RuntimeError, match="startup failed"):
         runtime._start_application()
 
+    assert runtime._kit_start_failed
     assert lifecycle == ["bridge", "application", "stop"]
 
 
@@ -516,12 +528,13 @@ def test_close_releases_camera_before_world_and_application(monkeypatch, runtime
     assert runtime._closed
 
 
-def test_close_continues_after_resource_cleanup_failure(runtime_context) -> None:
+@pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt])
+def test_close_continues_after_resource_cleanup_failure(runtime_context, error_type) -> None:
     lifecycle: list[str] = []
 
     def fail_camera_destroy() -> None:
         lifecycle.append("camera.destroy")
-        raise RuntimeError("camera cleanup failed")
+        raise error_type("camera cleanup failed")
 
     runtime = IsaacSimRuntime(runtime_context)
     runtime._camera = SimpleNamespace(destroy=fail_camera_destroy)
@@ -539,7 +552,7 @@ def test_close_continues_after_resource_cleanup_failure(runtime_context) -> None
         )
     )
 
-    with pytest.raises(RuntimeError, match="camera cleanup failed"):
+    with pytest.raises(error_type, match="camera cleanup failed"):
         runtime.close()
 
     assert lifecycle == [
@@ -799,3 +812,131 @@ def test_shared_terrain_uses_world_position_across_a_tile_boundary(runtime_conte
     assert state["ground_valid"].tolist() == [True, True]
     assert state["terrain_in_bounds"].tolist() == [False, False]
     torch.testing.assert_close(terrain.heights(torch.tensor([[[4.1, 0.]]])), torch.tensor([[torch.nan]]), equal_nan=True)
+
+
+def test_close_synchronizes_cuda_before_dropping_ray_meshes(monkeypatch, runtime_context):
+    runtime = IsaacSimRuntime(runtime_context)
+    events = []
+
+    class SceneRays:
+        device = torch.device("cuda:0")
+
+        def __del__(self):
+            events.append("meshes")
+
+    runtime._scene_rays = cast(Any, SceneRays())
+    runtime._world = SimpleNamespace(
+        stop=lambda: events.append("stop"),
+        clear=lambda: events.append("clear"),
+    )
+
+    def synchronize(device):
+        assert device == torch.device("cuda:0")
+        assert runtime._scene_rays is not None
+        with pytest.raises(RuntimeError, match="runtime is closed"):
+            runtime.get_scan_pose()
+        events.append("synchronize")
+
+    monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
+    runtime.close()
+    runtime.close()
+    assert events == ["synchronize", "meshes", "stop", "clear"]
+
+
+@pytest.mark.parametrize("retry", [True, False])
+def test_playback_cleanup_flushes_destroyed_camera_after_failed_kit_update(
+    runtime_context, fake_carb_settings, retry,
+):
+    runtime = IsaacSimRuntime(runtime_context)
+    runtime.render_mode = "rgb_array"
+    runtime._playback_restore = (None, False, False, False)
+    runtime._camera = SimpleNamespace(destroy=lambda: events.append("camera.destroy"))
+    runtime.camera_prim_path = "/World/Camera"
+    events = []
+
+    def update():
+        events.append("app.update")
+        if events.count("app.update") == 1:
+            raise RuntimeError("Kit update failed")
+
+    runtime._app = SimpleNamespace(update=update, close=lambda **kwargs: events.append("app.close"))
+    runtime._world = SimpleNamespace(
+        stage=SimpleNamespace(RemovePrim=lambda path: events.append("remove")),
+        stop=lambda: None,
+        clear=lambda: None,
+    )
+    with pytest.raises(RuntimeError, match="Kit update failed"):
+        runtime.terminate_playback()
+    assert runtime._camera is None
+    assert runtime.render_mode is None
+    if retry:
+        runtime.terminate_playback()
+        final = "remove"
+    else:
+        runtime.close()
+        final = "app.close"
+    assert runtime._playback_restore is None
+    assert events == ["camera.destroy", "app.update", "app.update", final]
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_isaac_runtime_does_not_start_a_second_application(runtime_context, monkeypatch, closed):
+    runtime = IsaacSimRuntime(runtime_context)
+    if closed:
+        runtime.close()
+    else:
+        runtime._app = object()
+    monkeypatch.setattr(runtime, "_start_application", lambda: pytest.fail("started a second Kit app"))
+    with pytest.raises(RuntimeError, match="configured once"):
+        runtime.configure(
+            num_envs=1, model_path=Path("test.usd"), ros_package_paths=(), sim_dt=.002,
+            frame_skip=10, render_mode=None, env_spacing=2., robot_prim_path="/Robot",
+            base_body_prim_path=None, foot_body_prim_paths=(), floor_prim_paths=(),
+            foot_contact_force_threshold=15., camera_prim_path=None, camera_resolution=(640, 480),
+            merge_fixed_joints=False, allow_self_collision=False, joint_stiffness=None,
+            joint_damping=None, reset_state=IsaacSimResetState(),
+        )
+
+
+@pytest.mark.parametrize("close_failed", [False, True])
+def test_kit_ownership_tracks_native_shutdown(runtime_context, monkeypatch, close_failed):
+    monkeypatch.setattr(isaac_sim_runtime, "_kit_owner", None)
+    owner = IsaacSimRuntime(runtime_context)
+    contender = IsaacSimRuntime(runtime_context)
+    successor = IsaacSimRuntime(runtime_context)
+    owner._claim_kit()
+
+    def close_application(*, wait_for_replicator):
+        assert not wait_for_replicator
+        with pytest.raises(RuntimeError, match="already owns Kit"):
+            successor._claim_kit()
+        if close_failed:
+            raise RuntimeError("native shutdown failed")
+
+    owner._app = SimpleNamespace(close=close_application)
+    with pytest.raises(RuntimeError, match="already owns Kit"):
+        contender._claim_kit()
+    contender.close()
+    with pytest.raises(RuntimeError, match="already owns Kit"):
+        successor._claim_kit()
+
+    if close_failed:
+        with pytest.raises(RuntimeError, match="native shutdown failed"):
+            owner.close()
+        with pytest.raises(RuntimeError, match="already owns Kit"):
+            successor._claim_kit()
+    else:
+        owner.close()
+        successor._claim_kit()
+    successor.close()
+
+
+def test_failed_native_startup_retains_kit_ownership(runtime_context, monkeypatch):
+    monkeypatch.setattr(isaac_sim_runtime, "_kit_owner", None)
+    owner = IsaacSimRuntime(runtime_context)
+    owner._claim_kit()
+    owner._kit_start_failed = True
+    owner.close()
+
+    successor = IsaacSimRuntime(runtime_context)
+    with pytest.raises(RuntimeError, match="already owns Kit"):
+        successor._claim_kit()

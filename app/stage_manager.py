@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
 from collections.abc import Mapping
+from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any
 
 from app.utils import CheckpointSelection
@@ -314,46 +315,33 @@ class StageManager:
         checkpoint_path: Path | None = None,
     ) -> None:
 
+        runner_config = {}
         if component.runner is None:
             if not hasattr(self, "runner"):
-                raise RuntimeError(
-                    f"runner instance is required."
-                )
-            self.runner.config_update(
-                component=component,
-                max_iterations=max_iterations,
-                stage_index=stage_index,
-                transition=transition,
-            )
-
+                raise RuntimeError("runner instance is required.")
         else:
             runner_type_name = component.runner.type
             if runner_type_name not in RUNNER_TYPE_MAP:
-                raise ValueError(
-                    f"Invalid runner type: {runner_type_name!r}. "
-                )
-
+                raise ValueError(f"Invalid runner type: {runner_type_name!r}.")
             runner_type = RUNNER_TYPE_MAP[runner_type_name]
             runner_config = load_yaml(component.runner.config)
+            if not isinstance(getattr(self, "runner", None), runner_type):
+                self.close()
+                self.runner = runner_type(context=self.context)
 
-            if (
-                not hasattr(self, "runner")
-                or not isinstance(self.runner, runner_type)
-            ):
-                self.runner = runner_type(
-                    context=self.context
-                )
-            if checkpoint_path is not None:
+        with ExitStack() as cleanup:
+            cleanup.callback(self.close)
+            if component.runner is not None and checkpoint_path is not None:
                 self.runner.prepare_checkpoint_load(checkpoint_path)
             self.runner.config_update(
                 component=component,
                 max_iterations=max_iterations,
                 stage_index=stage_index,
                 transition=transition,
-                **runner_config
+                **runner_config,
             )
+            cleanup.pop_all()
 
-        
 
     def test(self, num_episodes: int) -> None:
 
@@ -458,5 +446,6 @@ class StageManager:
     def close(self) -> None:
 
         if hasattr(self, "runner"):
-            self.runner.close()
+            runner = self.runner
             del self.runner
+            runner.close()

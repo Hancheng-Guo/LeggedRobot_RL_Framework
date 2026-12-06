@@ -779,3 +779,38 @@ def test_human_playback_polls_before_reset_and_each_step(
     )
 
     assert events == ["poll", "reset", "poll", "step", "poll", "step"]
+
+
+def test_runner_closes_environment_after_callback_failure(runtime_context):
+    runner = OnPolicyRunner(runtime_context)
+    calls = []
+
+    def fail_close():
+        calls.append("callback.failed")
+        raise RuntimeError("callback close failed")
+
+    runner.callbacks = cast(list[BaseCallback], [
+        SimpleNamespace(_on_close=fail_close),
+        SimpleNamespace(_on_close=lambda: calls.append("callback.closed")),
+    ])
+    runner.environment = cast(BaseEnv, SimpleNamespace(close=lambda: calls.append("environment")))
+    runner.algorithm = cast(OnPolicyAlgorithm, SimpleNamespace(close=lambda: calls.append("algorithm")))
+    with pytest.raises(RuntimeError, match="callback close failed"):
+        runner.close()
+    runner.close()
+    assert calls == ["callback.failed", "callback.closed", "environment", "algorithm"]
+
+def test_runner_closes_active_scene_if_configuration_fails(runtime_context, monkeypatch):
+    runner = OnPolicyRunner(runtime_context)
+    calls = []
+
+    def reject_algorithm(**kwargs):
+        raise RuntimeError("algorithm rejected scene metadata")
+
+    runner.environment = cast(BaseEnv, SimpleNamespace(close=lambda: calls.append("environment")))
+    monkeypatch.setattr(runner, "_build_environment", lambda **kwargs: None)
+    monkeypatch.setattr(runner, "_build_algorithm", reject_algorithm)
+    with pytest.raises(RuntimeError, match="algorithm rejected scene metadata"):
+        runner.config_update(Component(None, None, None, None, None, None), max_iterations=1, rollout_length=1)
+    assert calls == ["environment"]
+    assert not hasattr(runner, "environment")

@@ -16,6 +16,7 @@ from .managers import (
 from .managers.randomization import RandomizationBackend
 from .managers.curriculum.types import CurriculumSpaceConfigs, CurriculumSpaceProvider
 from .utils import TaskContext, TaskStepResult, ResetSnapshot, capture_task_reset_state
+from ..reset import ResetRollbackError
 
 
 class LocomotionTaskLogic(BaseTaskLogic):
@@ -218,8 +219,13 @@ class LocomotionTaskLogic(BaseTaskLogic):
             self.curriculum_manager.finalize_episodes(env_ids)
             self.curriculum_manager.resample(env_ids)
             self.randomization_manager.before_simulator_reset(env_ids)
-        except Exception:
-            self.abort_simulator_reset(env_ids)
+        except BaseException as error:
+            try:
+                self.abort_simulator_reset(env_ids)
+            except BaseException as rollback_error:
+                raise ResetRollbackError(
+                    "Task reset and rollback failed", [error, rollback_error]
+                )
             raise
 
 

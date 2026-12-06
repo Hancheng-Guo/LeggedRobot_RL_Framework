@@ -2,10 +2,11 @@ import pytest
 import torch
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import app.stage_manager as stage_manager_module
 from app.stage_manager import StageManager, StageTrainResult
+from runners import BaseRunner
 from runners.callbacks import BaseCallback, StageCallback
 from runners.on_policy import OnPolicyRunner
 from runners.types import TrainResult, TrainStopReason
@@ -834,3 +835,37 @@ def test_runner_removes_stage_callback() -> None:
     runner._set_stage_transition(None)
 
     assert runner.callbacks == [other_callback]
+
+@pytest.mark.parametrize("configure_fails", [False, True])
+def test_stage_runner_replacement_closes_previous_scene(
+    runtime_context, monkeypatch, configure_fails,
+):
+    calls = []
+
+    class Replacement:
+        def __init__(self, context):
+            calls.append("new.init")
+
+        def config_update(self, **kwargs):
+            calls.append("new.configure")
+            if configure_fails:
+                raise RuntimeError("runner config failed")
+
+        def close(self):
+            calls.append("new.close")
+
+    manager = StageManager.__new__(StageManager)
+    manager.context = runtime_context
+    manager.runner = cast(BaseRunner, SimpleNamespace(close=lambda: calls.append("old.close")))
+    monkeypatch.setitem(stage_manager_module.RUNNER_TYPE_MAP, "replacement", Replacement)
+    monkeypatch.setattr(stage_manager_module, "load_yaml", lambda _: {})
+    component = Component(ComponentInfo("replacement", Path("runner.yaml")), None, None, None, None, None)
+    if configure_fails:
+        with pytest.raises(RuntimeError, match="runner config failed"):
+            manager._build_runner(component, max_iterations=1)
+        assert not hasattr(manager, "runner")
+    else:
+        manager._build_runner(component, max_iterations=1)
+        assert isinstance(manager.runner, Replacement)
+        manager.close()
+    assert calls == ["old.close", "new.init", "new.configure", "new.close"]

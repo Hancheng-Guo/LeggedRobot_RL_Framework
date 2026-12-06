@@ -1,7 +1,7 @@
 import torch
 import numpy as np
 from pathlib import Path
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, ExitStack
 from typing import Any
 from copy import deepcopy
 from abc import ABC, abstractmethod
@@ -54,15 +54,28 @@ class BaseSimulator(ABC):
         simulator_state_manager_config: dict[str, Any],
     ) -> None:
 
-        self.simulator_state_manager = SimulatorStateManager(
+        manager = SimulatorStateManager(
             num_envs=self.num_envs,
             context=self.context,
             model_context=self.model_context,
             simulator=self,
             **simulator_state_manager_config,
         )
-        self.model_context = self.simulator_state_manager.model_context
-        self._simulator_state_manager_config = simulator_state_manager_config
+        with ExitStack() as cleanup:
+            cleanup.callback(self.close)
+            cleanup.callback(manager.close)
+            self._release_simulator_state_manager()
+            self.simulator_state_manager = manager
+            self.model_context = manager.model_context
+            self._simulator_state_manager_config = simulator_state_manager_config
+            cleanup.pop_all()
+
+
+    def _release_simulator_state_manager(self) -> None:
+        manager = getattr(self, "simulator_state_manager", None)
+        if manager is not None:
+            del self.simulator_state_manager
+            manager.close()
 
 
     def checkpoint_state_dict(self) -> dict[str, Any]:

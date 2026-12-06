@@ -4,7 +4,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
-from envs import VectorEnv
+from envs import BaseEnv, VectorEnv
+from envs.reset import ResetRollbackError
 from envs.simulators import BaseSimulator
 from envs.simulators.state import SimulatorState
 from envs.tasks import BaseTaskLogic
@@ -544,6 +545,9 @@ def test_new_backend_does_not_receive_previous_backend_resource_clears(runtime_c
         def config_update(self, component, num_envs):
             assert num_envs == 2
 
+        def close(self):
+            pass
+
     env = VectorEnv(runtime_context)
     env.num_envs = 2
     env.task = BaseTaskLogic(runtime_context)
@@ -554,3 +558,141 @@ def test_new_backend_does_not_receive_previous_backend_resource_clears(runtime_c
     env._build_simulator(Component(None, None, None, None, ComponentInfo("legacy", Path("legacy.yaml")), None))
     assert isinstance(env.simulator, LegacyBackend)
     assert env._simulator_requirement_keys == set()
+
+
+@pytest.mark.parametrize("terminate_fails", [False, True])
+def test_close_during_playback_releases_temporary_then_original(terminate_fails):
+    env = make_env()
+    calls = []
+
+    def terminate():
+        calls.append("terminate")
+        if terminate_fails:
+            raise RuntimeError("terminate failed")
+
+    env.simulator = cast(BaseSimulator, SimpleNamespace(close=lambda: calls.append("original")))
+    env._playback_environment = cast(BaseEnv, SimpleNamespace(
+        simulator=SimpleNamespace(terminate_playback=terminate),
+        close=lambda: calls.append("temporary"),
+    ))
+    if terminate_fails:
+        with pytest.raises(RuntimeError, match="terminate failed"):
+            env.close()
+    else:
+        env.close()
+    env.terminate_playback()
+    env.close()
+    assert env._playback_environment is None
+    assert calls == ["terminate", "temporary", "original"]
+
+
+@pytest.mark.parametrize("configure_fails", [False, True])
+def test_replacing_backend_closes_old_and_cleans_up_failed_candidate(
+    runtime_context, monkeypatch, configure_fails,
+):
+    calls = []
+
+    class NextBackend:
+        def __init__(self, context):
+            calls.append("new.init")
+
+        def config_update(self, **kwargs):
+            calls.append("new.configure")
+            if configure_fails:
+                raise RuntimeError("configure failed")
+
+        def close(self):
+            calls.append("new.close")
+
+    env = VectorEnv(runtime_context)
+    env.num_envs = 2
+    env.task = cast(BaseTaskLogic, SimpleNamespace(get_simulator_requirements=lambda: {}))
+    env.simulator = cast(BaseSimulator, SimpleNamespace(close=lambda: calls.append("old.close")))
+    monkeypatch.setattr("envs.vector_env.SIM_TYPE_MAP", {"next": NextBackend})
+    monkeypatch.setattr("envs.vector_env.load_yaml", lambda path: {})
+    component = Component(None, None, None, None, ComponentInfo("next", Path("next.yaml")), None)
+
+    if configure_fails:
+        with pytest.raises(RuntimeError, match="configure failed"):
+            env._build_simulator(component)
+        assert not hasattr(env, "simulator")
+        assert calls == ["old.close", "new.init", "new.configure", "new.close"]
+    else:
+        env._build_simulator(component)
+        assert isinstance(env.simulator, NextBackend)
+        assert calls == ["old.close", "new.init", "new.configure"]
+    env.close()
+
+
+def test_interrupted_reset_runs_rollback_and_keeps_scene_usable(monkeypatch):
+    env = make_env()
+    original = env.simulator.reset
+    calls = []
+
+    def interrupt(_ids=None):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(env.simulator, "reset", interrupt)
+    monkeypatch.setattr(env.task, "abort_simulator_reset", lambda ids: calls.append("abort"))
+    with pytest.raises(KeyboardInterrupt):
+        env.reset()
+    assert calls == ["abort"]
+    monkeypatch.setattr(env.simulator, "reset", original)
+    env.reset()
+
+
+@pytest.mark.parametrize("failure", ["rollback", "commit"])
+def test_reset_closes_inconsistent_scene(monkeypatch, failure):
+    env = make_env()
+    calls = []
+
+    def fail(*args, **kwargs):
+        raise RuntimeError(failure)
+
+    monkeypatch.setattr(env.simulator, "close", lambda: calls.append("close"), raising=False)
+    if failure == "rollback":
+        monkeypatch.setattr(env.simulator, "reset", fail)
+        monkeypatch.setattr(env.task, "abort_simulator_reset", fail)
+    else:
+        monkeypatch.setattr(env.task, "commit_simulator_reset", fail)
+    with pytest.raises(ResetRollbackError, match=failure):
+        env.reset()
+    with pytest.raises(RuntimeError, match="Configure the environment"):
+        env.step(torch.zeros(2, 1))
+    env.close()
+    assert calls == ["close"]
+    assert not hasattr(env, "simulator")
+
+def test_failed_reconfiguration_closes_environment_before_any_further_steps(monkeypatch):
+    env = make_env()
+    calls = []
+
+    def reject_configuration(component):
+        raise RuntimeError("backend rejected scene")
+
+    monkeypatch.setattr(env, "_prepare_task", lambda **kwargs: None)
+    monkeypatch.setattr(env, "_build_simulator", reject_configuration)
+    monkeypatch.setattr(env.simulator, "close", lambda: calls.append("close"), raising=False)
+    with pytest.raises(RuntimeError, match="backend rejected scene"):
+        env.config_update(Component(None, None, None, None, None, None), num_envs=3)
+    with pytest.raises(RuntimeError, match="Configure the environment"):
+        env.step(torch.zeros(3, 1))
+    assert calls == ["close"]
+    assert not hasattr(env, "task")
+
+@pytest.mark.parametrize("method", ["step", "get_state"])
+def test_failed_simulator_step_or_scan_retires_environment(monkeypatch, method):
+    env = make_env()
+    closed = []
+
+    def fail(*args):
+        raise RuntimeError("simulator transition failed")
+
+    monkeypatch.setattr(env.simulator, "close", lambda: closed.append(True), raising=False)
+    monkeypatch.setattr(env.simulator, method, fail)
+    with pytest.raises(RuntimeError, match="simulator transition failed"):
+        env.step(torch.zeros(2, 1))
+    with pytest.raises(RuntimeError, match="Configure the environment"):
+        env.step(torch.zeros(2, 1))
+    assert closed == [True]
+    assert env.current_episode_steps.tolist() == [0, 0]

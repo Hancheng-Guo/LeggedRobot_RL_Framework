@@ -38,7 +38,7 @@ class FootTerrainScan(BaseSimulatorStateTerm):
         super().__init__(name)
 
         self._model_context = model_context
-        self._simulator = simulator
+        self._simulator: ScanRayProvider | None = simulator
 
         foot_count = model_context.foot_geom_ids.numel()
         if foot_count == 0:
@@ -205,9 +205,9 @@ class FootTerrainScan(BaseSimulatorStateTerm):
             raise ValueError(
                 "foot_terrain_scan.mount_names requires one unique mount per foot."
             )
-        self._mount_positions, self._mount_axes = self._simulator.resolve_scan_mounts(
-            tuple(mount_names)
-        )
+        (
+            self._mount_positions, self._mount_axes
+        ) = self._require_simulator().resolve_scan_mounts(tuple(mount_names))
         for values in (self._mount_positions, self._mount_axes):
             if values.shape != (foot_count, 3) or not values.isfinite().all():
                 raise ValueError("Invalid foot_terrain_scan mount geometry.")
@@ -278,6 +278,7 @@ class FootTerrainScan(BaseSimulatorStateTerm):
         env_ids: torch.Tensor | None,
     ) -> dict[str, torch.Tensor]:
 
+        self._require_simulator()
         buffer = self.frame_buffer
         if buffer is None:
             return self._measure(*self._state_pose(state), env_ids)
@@ -318,8 +319,19 @@ class FootTerrainScan(BaseSimulatorStateTerm):
 
 
     def capture_frame(self) -> None:
+        simulator = self._require_simulator()
         assert self.frame_buffer is not None
-        self._store_frame(None, *self._simulator.get_scan_pose())
+        self._store_frame(None, *simulator.get_scan_pose())
+
+
+    def close(self) -> None:
+        self._simulator = None
+
+
+    def _require_simulator(self) -> ScanRayProvider:
+        if self._simulator is None:
+            raise RuntimeError("The foot terrain scan is closed.")
+        return self._simulator
 
 
     def _store_frame(
@@ -383,7 +395,7 @@ class FootTerrainScan(BaseSimulatorStateTerm):
         ray_directions_world = torch.einsum("nij,nfkj->nfki", base_to_world, ray_directions_base)
         ray_directions_world = torch.where(ray_enabled[..., None], ray_directions_world, 0.)
         ray_origins_world = base_pos_world[:, None] + self._mount_positions @ base_to_world.transpose(1, 2)
-        hit_distance, ground_hit = self._simulator.query_surface_rays(
+        hit_distance, ground_hit = self._require_simulator().query_surface_rays(
             origins=ray_origins_world,
             directions=ray_directions_world,
             max_distance=self.max_distance,

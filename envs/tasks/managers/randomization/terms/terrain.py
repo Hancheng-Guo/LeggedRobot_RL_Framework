@@ -22,12 +22,13 @@ from .terrain_category import (
 from .terrain_difficulty import (
     TerrainDifficultyConfig, TerrainDifficultyTerm, difficulty_value
 )
-from envs.simulators.terrain import (
+from .....simulators.terrain import (
     StaticTerrainBackend, TerrainBackend, TerrainGeometry, TerrainPatch, TerrainRegionKey,
 )
-from envs.tasks.managers.curriculum import (
+from .....tasks.managers.curriculum import (
     CurriculumTermProvider, CurriculumSpaceConfig, CurriculumSpaceConfigs,
 )
+from .....reset import ResetRollbackError
 from utils import RuntimeContext
 
 
@@ -1069,14 +1070,15 @@ class TerrainRandomizationTerm(BaseRandomizationTerm):
                             for _, patch in updates
                         ]
                     )
-        except Exception as error:
+        except BaseException as error:
             try:
                 self.abort_simulator_reset(env_ids)
-            except Exception as rollback_error:
-                raise ExceptionGroup(
+            except BaseException as rollback_error:
+                self._pending = None
+                raise ResetRollbackError(
                     "Terrain update and rollback failed",
                     [error, rollback_error]
-                ) from error
+                )
             raise
 
 
@@ -1097,14 +1099,15 @@ class TerrainRandomizationTerm(BaseRandomizationTerm):
         try:
             positions = self._spawn_positions(env_ids_tensor, self._pending.patches)
             self.simulator.set_root_positions(env_ids_tensor, positions)
-        except Exception as error:
+        except BaseException as error:
             try:
                 self.abort_simulator_reset(env_ids)
-            except Exception as rollback_error:
-                raise ExceptionGroup(
+            except BaseException as rollback_error:
+                self._pending = None
+                raise ResetRollbackError(
                     "Terrain spawn and rollback failed",
                     [error, rollback_error]
-                ) from error
+                )
             raise
 
 
@@ -1136,10 +1139,8 @@ class TerrainRandomizationTerm(BaseRandomizationTerm):
         env_ids: torch.Tensor | None = None,
     ) -> None:
 
-        if self._pending is None:
-            return
         pending = self._pending
-        if pending.physical_state is not None:
+        if pending is not None and pending.physical_state is not None:
             self.simulator.restore_reset_state(pending.physical_state)
         self._pending = None
 

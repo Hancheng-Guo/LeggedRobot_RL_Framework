@@ -41,7 +41,15 @@
 
 ## 2. 安装与运行
 
-建议为 MuJoCo 和 Isaac Sim 分别创建 Python 环境。
+建议为 MuJoCo 和 Isaac Sim 分别创建 Python 环境。如果使用 conda 管理虚拟环境，在 PowerShell 里运行下面的命令，新建并激活一个 Python 3.12 环境。
+
+```powershell
+# 请将下列的 <env_name> 替换为设定的环境名以构建虚拟环境
+conda create -n <env_name> python=3.12 pip    
+conda activate <env_name>
+```
+
+随后在激活的环境中运行下列对应的可选指令。
 
 ```powershell
 # MuJoCo
@@ -51,7 +59,7 @@ python -m pip install -r requirements-mujoco.txt
 python -m pip install -r requirements-isaacsim.txt
 python -m tools.configure_isaac_environment
 
-# 开发与测试依赖（可选）
+# 开发与测试依赖
 python -m pip install -r requirements/dev.txt -c requirements/constraints/dev.txt
 ```
 

@@ -9,7 +9,7 @@ from .terms import BaseRandomizationTerm, get_randomization_class
 from ....tasks.managers.curriculum import CurriculumSpaceConfig, CurriculumSpaceConfigs
 from ....tasks.utils import StateManager
 from ....reset import ResetRollbackError
-from utils import RuntimeContext
+from utils import DiscreteHistogram, RuntimeContext
 
 
 class RandomizationManager(StateManager):
@@ -74,6 +74,14 @@ class RandomizationManager(StateManager):
     def set_training_mode(self, training: bool) -> None:
         for term in self.terms.values():
             term.set_training_mode(training)
+
+
+    def collect_metrics(self) -> dict[str, float | int | DiscreteHistogram]:
+        return {
+            f"randomization/{name}/{key}": value
+            for name, term in self.terms.items()
+            for key, value in term.collect_metrics().items()
+        }
 
 
     def _build_terms(

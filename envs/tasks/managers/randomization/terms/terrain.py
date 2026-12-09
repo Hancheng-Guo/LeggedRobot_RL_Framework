@@ -29,7 +29,7 @@ from .....tasks.managers.curriculum import (
     CurriculumTermProvider, CurriculumSpaceConfig, CurriculumSpaceConfigs,
 )
 from .....reset import ResetRollbackError
-from utils import RuntimeContext
+from utils import DiscreteHistogram, RuntimeContext
 
 
 @dataclass(frozen=True)
@@ -631,6 +631,13 @@ class TerrainRandomizationTerm(BaseRandomizationTerm):
             [None] * num_envs if self.assignments is not None else []
         )
         self._pending: _PendingTerrainReset | None = None
+        self._pending_fixed_plane_count = 0
+        self._category_counts = dict.fromkeys(self.config.category.values, 0)
+        self._difficulty_counts = dict.fromkeys(self.config.difficulty.values, 0)
+        self._reported_assignment_counts = {
+            "category": (0,) * len(self._category_counts),
+            "difficulty": (0,) * len(self._difficulty_counts),
+        }
 
 
     def _ensure_no_pending_reset(self) -> None:
@@ -999,7 +1006,10 @@ class TerrainRandomizationTerm(BaseRandomizationTerm):
 
         self._ensure_no_pending_reset()
         env_ids_list = self._selected_ids(env_ids)
-        if self.assignments is None or not env_ids_list:
+        if self.assignments is None:
+            self._pending_fixed_plane_count = len(env_ids_list)
+            return
+        if not env_ids_list:
             return
 
         candidate = deepcopy(self.assignments)
@@ -1117,6 +1127,11 @@ class TerrainRandomizationTerm(BaseRandomizationTerm):
     ) -> None:
 
         if self._pending is None:
+            if self.training and self._pending_fixed_plane_count:
+                self._category_counts["plane"] += self._pending_fixed_plane_count
+                difficulty = self.config.difficulty.values[0]
+                self._difficulty_counts[difficulty] += self._pending_fixed_plane_count
+            self._pending_fixed_plane_count = 0
             return
         assert self.assignments is not None
         pending = self._pending
@@ -1132,6 +1147,10 @@ class TerrainRandomizationTerm(BaseRandomizationTerm):
             self._restored_envs.discard(env_id)
         self._spawn_generations = pending.spawn_generations
         self._pending = None
+        if self.training:
+            for patch in pending.patches:
+                self._category_counts[patch.terrain_type] += 1
+                self._difficulty_counts[patch.difficulty] += 1
 
 
     def abort_simulator_reset(
@@ -1143,6 +1162,29 @@ class TerrainRandomizationTerm(BaseRandomizationTerm):
         if pending is not None and pending.physical_state is not None:
             self.simulator.restore_reset_state(pending.physical_state)
         self._pending = None
+        self._pending_fixed_plane_count = 0
+
+
+    def collect_metrics(self) -> dict[str, float | int | DiscreteHistogram]:
+        """Report cumulative fractions and emit each new assignment once."""
+        count = sum(self._category_counts.values())
+        if count == 0:
+            return {}
+        metrics: dict[str, float | int | DiscreteHistogram] = {"assignment_count": count}
+        for axis, counts in (
+            ("category", self._category_counts), ("difficulty", self._difficulty_counts)
+        ):
+            metrics.update(
+                {f"{axis}/{label}": value / count for label, value in counts.items()}
+            )
+            totals = tuple(counts.values())
+            previous_totals = self._reported_assignment_counts[axis]
+            if totals != previous_totals:
+                metrics[axis] = DiscreteHistogram(tuple(
+                    total - previous for total, previous in zip(totals, previous_totals)
+                ))
+                self._reported_assignment_counts[axis] = totals
+        return metrics
 
 
     def set_difficulty(

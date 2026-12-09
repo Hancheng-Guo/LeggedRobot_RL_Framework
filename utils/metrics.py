@@ -1,7 +1,15 @@
 import torch
 from collections.abc import Mapping
+from dataclasses import dataclass
 from numbers import Real
 from typing import Any
+
+
+@dataclass(frozen=True)
+class DiscreteHistogram:
+    """Counts for consecutive integer bins starting at zero."""
+
+    counts: tuple[int, ...]
 
 
 def scalar_metrics(info: Mapping[str, Any]) -> dict[str, float]:

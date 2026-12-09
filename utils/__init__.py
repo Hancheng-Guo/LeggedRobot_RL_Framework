@@ -25,12 +25,12 @@ from .logging import (
     get_logger,
 )
 from .matching import resolve_metric_name
+from .metrics import DiscreteHistogram, scalar_metrics, scalar_value
 from .param import update_attributes
 from .path import fill_path, fill_paths
 from .run_directory import select_run_dir
 from .runtime import RuntimeContext
 from .save import atomic_save
-from .scalar import scalar_metrics, scalar_value
 from .string import camel_to_snake
 from .tensorboard import launch_tensorboard
 
@@ -62,6 +62,10 @@ __all__ = (
 
     "resolve_metric_name",
 
+    "DiscreteHistogram",
+    "scalar_metrics",
+    "scalar_value",
+
     "update_attributes",
 
     "fill_path",
@@ -72,9 +76,6 @@ __all__ = (
     "RuntimeContext",
 
     "atomic_save",
-
-    "scalar_metrics",
-    "scalar_value",
 
     "camel_to_snake",
 

@@ -1,16 +1,20 @@
 """Stage-four sampling, reset transactions and backend-neutral persistence."""
 from copy import deepcopy
 from dataclasses import replace
+from pathlib import Path
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
 import torch
+from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
 from envs.tasks.locomotion import LocomotionTaskLogic
 from envs.tasks.managers.curriculum.terms.reward import BaseLpacReward
 from envs.tasks.managers.randomization.terms.terrain import TerrainRandomizationTerm
 from envs.simulators.terrain import TerrainSpawnGeometry
-from utils import Component
+from runners.callbacks.tensorboard import TensorboardCallback
+from utils import Component, DiscreteHistogram, load_yaml
 
 
 class TerrainBackend:
@@ -127,6 +131,78 @@ def reset(task, backend, env_ids=None):
     except Exception:
         task.abort_simulator_reset(env_ids)
         raise
+
+
+@pytest.mark.parametrize("runner_config", ["mujoco_rollout_256.yaml", "isaac_rollout_64.yaml"])
+def test_terrain_assignment_axes_are_logged_as_discrete_histograms(
+    runtime_context, model_context, tmp_path, monkeypatch, runner_config,
+):
+    context = replace(runtime_context, save_dir=tmp_path)
+    task, backend = make_task(context, model_context, sampling="Uniform")
+    term = terrain(task)
+    selected = [("plane", .25), ("rough", .25), ("slope", 1.)]
+    monkeypatch.setattr(term, "_sample_conditions", selected.__getitem__)
+
+    config = load_yaml(Path(__file__).parents[1] / "configs" / "runners" / runner_config)
+    options = next(entry["tensorboard"] for entry in config["callbacks"] if "tensorboard" in entry)
+    callback = TensorboardCallback(runner=Mock(), context=context, **(options | {"step_log_interval": 1}))
+    prefix = "randomization/terrain"
+    try:
+        reset(task, backend)
+        first_metrics = task.collect_metrics()
+        assert first_metrics[f"{prefix}/category"] == DiscreteHistogram((1, 1, 1))
+        assert first_metrics[f"{prefix}/difficulty"] == DiscreteHistogram((2, 1))
+        callback._on_step_end(first_metrics)
+
+        selected[0] = ("rough", .25)
+        reset(task, backend, torch.tensor([0, 2]))
+        callback._on_step_end(task.collect_metrics())
+
+        env_ids = torch.tensor([1])
+        task.before_simulator_reset(env_ids)
+        task.abort_simulator_reset(env_ids)
+        task.set_training_mode(False)
+        reset(task, backend, env_ids)
+        metrics = task.collect_metrics()
+        assert f"{prefix}/category" not in metrics and f"{prefix}/difficulty" not in metrics
+        assert metrics[f"{prefix}/assignment_count"] == 5
+        assert metrics[f"{prefix}/category/slope"] == pytest.approx(.4)
+        assert metrics[f"{prefix}/difficulty/0.25"] == pytest.approx(.6)
+        callback._on_step_end(metrics)
+        callback._on_train_end()
+    finally:
+        callback._on_close()
+
+    events = EventAccumulator(str(callback.tensorboard_log_dir)).Reload()
+    categories = events.Histograms(f"{prefix}/category/distribution")[0].histogram_value
+    difficulties = events.Histograms(f"{prefix}/difficulty/distribution")[0].histogram_value
+    assert categories.num == difficulties.num == 5
+    assert categories.bucket == [0, 1, 2, 2]
+    assert difficulties.bucket == [0, 3, 2]
+
+
+def test_fixed_plane_metrics_count_only_committed_training_resets(runtime_context, model_context):
+    task, backend = make_task(runtime_context, model_context, sampling="Fixed", category="plane")
+    term = terrain(task)
+    assert term.assignments is None
+    env_ids = torch.tensor([0])
+    task.before_simulator_reset(env_ids)
+    task.abort_simulator_reset(env_ids)
+    assert term.collect_metrics() == {}
+
+    reset(task, backend, env_ids)
+    assert term.collect_metrics() == {
+        "assignment_count": 1,
+        "category/plane": 1.,
+        "difficulty/0.25": 1.,
+        "category": DiscreteHistogram((1,)),
+        "difficulty": DiscreteHistogram((1,)),
+    }
+    term.commit_simulator_reset(env_ids)
+    reset(task, backend, torch.empty(0, dtype=torch.long))
+    assert term.collect_metrics() == {
+        "assignment_count": 1, "category/plane": 1., "difficulty/0.25": 1.,
+    }
 
 
 def curriculum_runtime_state(owner):

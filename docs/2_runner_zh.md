@@ -51,6 +51,8 @@ callbacks:
 
 step_metrics 的键可以是指标全名或通配模式。记录标量（包括只有一个元素的张量）用 `value`；对于逐环境张量，选用 `mean`、`std`、`min`、`max` 或 `histogram`。例如要比较各环境的跟踪表现，可以把 `"reward/*": [mean]` 改为 `"reward/*": [mean, std]`，在 TensorBoard 中同时观察均值和离散程度。
 
+启用 terrain randomization 时，项目的 MuJoCo 和 Isaac Sim runner 配置会在 TensorBoard 的 Histograms 中同时记录 `randomization/terrain/category/distribution` 和 `randomization/terrain/difficulty/distribution`。两张图的横轴都是各自 `params.values` 中从 0 开始的候选编号，每个直方图区间统计该段内成功重置的训练环境。如需在 Scalars 中查看累计占比和样本数，可在 `step_metrics` 中为 `randomization/terrain/category/*`、`randomization/terrain/difficulty/*` 和 `randomization/terrain/assignment_count` 配置 `[value]`。
+
 自适应学习率的 monitor 需匹配一个支持的指标：`rollout/approx_kl`、`rollout/clip_fraction` 或 `rollout/entropy`。以示例 Runner 的 approx_kl 为例，窗口均值超过上限时学习率乘以 factor，低于下限时除以 factor。两个边界须递增，factor 须在 0 与 1 之间。
 
 ## 2.2 播放时的速度追踪图

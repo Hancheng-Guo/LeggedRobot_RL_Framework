@@ -344,4 +344,5 @@ class LocomotionTaskLogic(BaseTaskLogic):
         return (
             super().collect_metrics()
             | self.curriculum_manager.collect_metrics()
+            | self.randomization_manager.collect_metrics()
         )

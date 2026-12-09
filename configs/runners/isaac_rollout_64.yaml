@@ -20,6 +20,8 @@ callbacks:
         "reward/*": [mean]
         "termination/*": [mean]
         "command/*": [histogram]
+        "randomization/terrain/category": [histogram]
+        "randomization/terrain/difficulty": [histogram]
         "curriculum/*": [histogram]
         "curriculum/*/coverage": [value]
         "curriculum/*/valid_cell_count": [value]

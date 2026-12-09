@@ -6,7 +6,7 @@ from typing import Any, Protocol
 
 from envs.tasks.managers.curriculum import CurriculumSpaceConfigs
 from envs.tasks.utils import StateOwner
-from utils import RuntimeContext
+from utils import DiscreteHistogram, RuntimeContext
 
 
 class RandomizationBackend(Protocol):
@@ -102,3 +102,7 @@ class BaseRandomizationTerm(StateOwner, ABC):
     ) -> None:
         """Undo a pending reset; must be safe to call more than once."""
         pass
+
+
+    def collect_metrics(self) -> dict[str, float | int | DiscreteHistogram]:
+        return {}

@@ -10,6 +10,7 @@ from typing import Any
 from .base import BaseCallback
 from runners import BaseRunner
 from utils import (
+    DiscreteHistogram,
     RuntimeContext,
     get_logger,
     scalar_metrics,
@@ -83,6 +84,28 @@ class _HistogramAccumulator:
         self.sum_squares += torch.square(flat_values).sum()
         self.minimum.copy_(torch.minimum(self.minimum, flat_values.min()))
         self.maximum.copy_(torch.maximum(self.maximum, flat_values.max()))
+
+
+    def update_discrete(
+        self,
+        counts: tuple[int, ...],
+    ) -> None:
+
+        frequencies = torch.as_tensor(
+            counts, dtype=self.counts.dtype, device=self.counts.device,
+        )
+        occupied = frequencies.nonzero().flatten()
+        if not occupied.numel():
+            return
+        centers = torch.arange(
+            frequencies.numel(), dtype=self.total.dtype, device=self.total.device,
+        )
+        self.counts += frequencies
+        self.num += frequencies.sum()
+        self.total += (frequencies * centers).sum()
+        self.sum_squares += (frequencies * centers.square()).sum()
+        self.minimum.copy_(torch.minimum(self.minimum, centers[occupied[0]]))
+        self.maximum.copy_(torch.maximum(self.maximum, centers[occupied[-1]]))
 
 
 class TensorboardCallback(BaseCallback):
@@ -222,7 +245,7 @@ class TensorboardCallback(BaseCallback):
         self,
         *args, **kwargs,
     ) -> bool:
-        
+        self._flush_histograms()
         self._ensure_writer().flush()
         return True
 
@@ -253,6 +276,11 @@ class TensorboardCallback(BaseCallback):
             
             reductions = self._matching_reductions(name)
             if not reductions:
+                continue
+
+            if isinstance(value, DiscreteHistogram):
+                if "histogram" in reductions:
+                    self._accumulate_discrete_histogram(name, value)
                 continue
 
             if name in scalar_values:
@@ -344,6 +372,22 @@ class TensorboardCallback(BaseCallback):
                 global_step=self.global_step,
             )
         self._pending_histograms.clear()
+
+
+    def _accumulate_discrete_histogram(
+        self,
+        name: str,
+        histogram: DiscreteHistogram,
+    ) -> None:
+
+        accumulator = self._pending_histograms.get(name)
+        if accumulator is None:
+            accumulator = _HistogramAccumulator.create(
+                torch.empty((), dtype=torch.float64),
+                [index - .5 for index in range(len(histogram.counts) + 1)],
+            )
+            self._pending_histograms[name] = accumulator
+        accumulator.update_discrete(histogram.counts)
 
 
     def _ensure_writer(

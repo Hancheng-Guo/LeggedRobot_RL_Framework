@@ -7,9 +7,16 @@ from typing import Any
 
 @dataclass(frozen=True)
 class DiscreteHistogram:
-    """Counts for consecutive integer bins starting at zero."""
+    """Counts for consecutive integer bins, with optional names for those bins."""
 
     counts: tuple[int, ...]
+    labels: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.labels is not None and len(self.labels) != len(self.counts):
+            raise ValueError(
+                "Discrete histogram labels must match the number of bins."
+            )
 
 
 def scalar_metrics(info: Mapping[str, Any]) -> dict[str, float]:

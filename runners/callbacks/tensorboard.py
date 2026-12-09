@@ -1,11 +1,14 @@
 import torch
+from collections import Counter
+from contextlib import ExitStack
 from dataclasses import dataclass
-from torch.utils.tensorboard import SummaryWriter
 from tensorboard.program import TensorBoard
+from torch.utils.tensorboard import SummaryWriter
 from collections.abc import Mapping, Sequence
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from .base import BaseCallback
 from runners import BaseRunner
@@ -30,12 +33,15 @@ class _HistogramAccumulator:
     sum_squares: torch.Tensor
     minimum: torch.Tensor
     maximum: torch.Tensor
+    labels: tuple[str, ...] | None = None
 
     @classmethod
     def create(
         cls,
         values: torch.Tensor,
         bin_edges: Sequence[float],
+        *,
+        labels: tuple[str, ...] | None = None,
     ) -> "_HistogramAccumulator":
 
         edges = torch.as_tensor(
@@ -61,6 +67,7 @@ class _HistogramAccumulator:
             maximum=torch.full(
                 (), -torch.inf, dtype=values.dtype, device=values.device
             ),
+            labels=labels,
         )
 
     def update(
@@ -108,17 +115,20 @@ class _HistogramAccumulator:
         self.maximum.copy_(torch.maximum(self.maximum, centers[occupied[-1]]))
 
 
+@dataclass
+class _MultilineAccumulator:
+    counts: list[int]
+    labels: tuple[str, ...] | None
+
+
 class TensorboardCallback(BaseCallback):
 
     _SERVER_URLS: dict[Path, str] = {}
-
+    _MULTILINE_REDUCTIONS = frozenset(("multiline_count", "multiline_share"))
     _METRIC_REDUCTIONS = frozenset((
         "value",
-        "mean",
-        "std",
-        "min",
-        "max",
-        "histogram",
+        "mean", "std", "min", "max",
+        "histogram", *_MULTILINE_REDUCTIONS,
     ))
 
     def __init__(
@@ -127,7 +137,7 @@ class TensorboardCallback(BaseCallback):
         context: RuntimeContext,
         log_dir: str = "tensorboard",
         step_log_interval: int = 1,
-        histogram_step_interval: int = 2000,
+        distribution_step_interval: int = 2000,
         flush_secs: int = 10,
         initial_load_timeout: float = 600.0,
         max_reload_threads: int = 4,
@@ -138,9 +148,9 @@ class TensorboardCallback(BaseCallback):
         
         if step_log_interval <= 0:
             raise ValueError("'step_log_interval' must be greater than 0.")
-        if histogram_step_interval <= 0:
+        if distribution_step_interval <= 0:
             raise ValueError(
-                "'histogram_step_interval' must be greater than 0."
+                "'distribution_step_interval' must be greater than 0."
             )
         if (
             not isinstance(flush_secs, int)
@@ -161,7 +171,7 @@ class TensorboardCallback(BaseCallback):
 
         self.runner = runner
         self.step_log_interval = step_log_interval
-        self.histogram_step_interval = histogram_step_interval
+        self.distribution_step_interval = distribution_step_interval
         self.flush_secs = flush_secs
         self.initial_load_timeout = float(initial_load_timeout)
         self.max_reload_threads = max_reload_threads
@@ -174,9 +184,17 @@ class TensorboardCallback(BaseCallback):
         )
 
         self.writer: SummaryWriter | None = None
+        run_name = (
+            self.tensorboard_log_dir.name if stage_index is not None
+            else Path(context.save_dir).resolve().name
+        )
+        self._multiline_run_prefix = f"{self._run_path_component(run_name)}_"
+        self._multiline_writers: dict[Path, SummaryWriter] = {}
+        self._purge_step: int | None = None
         self.global_step = 0
         self.global_iteration = 0
         self._pending_histograms: dict[str, _HistogramAccumulator] = {}
+        self._multiline_counts: dict[str, _MultilineAccumulator] = {}
         self.tensorboard_url: str
         self._server_started = False
         self._closed = False
@@ -190,14 +208,15 @@ class TensorboardCallback(BaseCallback):
         completed_iterations = self.runner.current_iteration + 1
         self.global_iteration = completed_iterations
         self.global_step = self.global_iteration * self.runner.rollout_length
-        writer = self._ensure_writer(
-            purge_step=(
-                self.global_step + 1
-                if completed_iterations > 0
-                else None
+        if completed_iterations > 0:
+            self._purge_step = self.global_step + 1
+            # Resume each existing series even if no more samples reach that series.
+            event_files = self.tensorboard_root_dir.glob(
+                f"{self._multiline_run_prefix}*/events.out.tfevents.*"
             )
-        )
-        writer.flush()
+            for run_dir in {path.parent for path in event_files}:
+                self._ensure_multiline_writer(run_dir).flush()
+        self._ensure_writer().flush()
 
         if not self._server_started:
             if self.tensorboard_root_dir not in self._SERVER_URLS:
@@ -247,6 +266,8 @@ class TensorboardCallback(BaseCallback):
     ) -> bool:
         self._flush_histograms()
         self._ensure_writer().flush()
+        for writer in self._multiline_writers.values():
+            writer.flush()
         return True
 
 
@@ -257,8 +278,13 @@ class TensorboardCallback(BaseCallback):
         
         if not self._closed:
             self._pending_histograms.clear()
-            if self.writer is not None:
-                self.writer.close()
+            self._multiline_counts.clear()
+            with ExitStack() as cleanup:
+                if self.writer is not None:
+                    cleanup.callback(self.writer.close)
+                for writer in self._multiline_writers.values():
+                    cleanup.callback(writer.close)
+                self._multiline_writers.clear()
             self._closed = True
         return True
 
@@ -279,8 +305,14 @@ class TensorboardCallback(BaseCallback):
                 continue
 
             if isinstance(value, DiscreteHistogram):
-                if "histogram" in reductions:
+                if not reductions.isdisjoint(self._MULTILINE_REDUCTIONS):
+                    self._accumulate_multiline_counts(name, value)
+                elif "histogram" in reductions:
                     self._accumulate_discrete_histogram(name, value)
+                continue
+
+            reductions.difference_update(self._MULTILINE_REDUCTIONS)
+            if not reductions:
                 continue
 
             if name in scalar_values:
@@ -297,8 +329,7 @@ class TensorboardCallback(BaseCallback):
 
             if "value" in reductions:
                 raise ValueError(
-                    f"Vector metric {name!r} cannot use the 'value' "
-                    "reduction."
+                    f"Vector metric {name!r} cannot use the 'value' reduction."
                 )
 
             tensor = value.detach().float()
@@ -319,8 +350,9 @@ class TensorboardCallback(BaseCallback):
                 # callback-owned tensors instead of retaining ``tensor``.
                 self._accumulate_histogram(name, tensor)
 
-        if self.global_step % self.histogram_step_interval == 0:
+        if self.global_step % self.distribution_step_interval == 0:
             self._flush_histograms()
+            self._flush_multiline()
 
 
     def _accumulate_histogram(
@@ -344,7 +376,8 @@ class TensorboardCallback(BaseCallback):
 
         writer = self._ensure_writer()
         for name, accumulator in self._pending_histograms.items():
-            if not int(accumulator.num.item()):
+            sample_count = int(accumulator.num.item())
+            if sample_count == 0:
                 continue
             counts = accumulator.counts.cpu()
             edges = accumulator.bin_edges.cpu()
@@ -361,10 +394,10 @@ class TensorboardCallback(BaseCallback):
                 ))
                 bucket_limits = edges[:last_bin + 2]
             writer.add_histogram_raw(
-                f"{name}/distribution",
+                name,
                 min=float(accumulator.minimum.item()),
                 max=float(accumulator.maximum.item()),
-                num=int(accumulator.num.item()),
+                num=sample_count,
                 sum=float(accumulator.total.item()),
                 sum_squares=float(accumulator.sum_squares.item()),
                 bucket_limits=bucket_limits.tolist(),
@@ -385,20 +418,116 @@ class TensorboardCallback(BaseCallback):
             accumulator = _HistogramAccumulator.create(
                 torch.empty((), dtype=torch.float64),
                 [index - .5 for index in range(len(histogram.counts) + 1)],
+                labels=histogram.labels,
             )
             self._pending_histograms[name] = accumulator
+        elif (
+            accumulator.labels != histogram.labels
+            or accumulator.counts.numel() != len(histogram.counts)
+        ):
+            raise ValueError(
+                f"Discrete histogram bins changed while accumulating {name!r}."
+            )
         accumulator.update_discrete(histogram.counts)
 
 
-    def _ensure_writer(
+    def _accumulate_multiline_counts(
         self,
-        purge_step: int | None = None,
-    ) -> SummaryWriter:
+        name: str,
+        histogram: DiscreteHistogram,
+    ) -> None:
 
+        pending = self._multiline_counts.get(name)
+        if pending is None:
+            self._multiline_counts[name] = _MultilineAccumulator(
+                counts=list(histogram.counts),
+                labels=histogram.labels,
+            )
+            return
+
+        if (
+            pending.labels != histogram.labels
+            or len(pending.counts) != len(histogram.counts)
+        ):
+            raise ValueError(
+                f"Discrete histogram bins changed for multiline metric {name!r}."
+            )
+
+        for index, count in enumerate(histogram.counts):
+            pending.counts[index] += count
+
+
+    def _flush_multiline(self) -> None:
+        for name, pending in self._multiline_counts.items():
+            self._write_multiline(name, pending.counts, pending.labels)
+            for index in range(len(pending.counts)):
+                pending.counts[index] = 0
+
+
+    def _write_multiline(
+        self,
+        name: str,
+        counts: Sequence[int],
+        labels: tuple[str, ...] | None,
+    ) -> None:
+
+        reductions = self._matching_reductions(name)
+        write_count = "multiline_count" in reductions
+        write_share = "multiline_share" in reductions
+        total_count = sum(counts) if write_share else 0
+        # Reserve underscores for separators between the run, metric and candidate.
+        metric_name = self._run_path_component(name).replace("_", "%5F").replace("%2F", "_")
+        if labels is None:
+            labels = tuple(str(index) for index in range(len(counts)))
+        duplicate_labels = Counter(label.casefold() for label in labels)
+        for index, (label, count) in enumerate(zip(labels, counts, strict=True)):
+            label_name = self._run_path_component(label).replace("_", "%5F")
+            if duplicate_labels[label.casefold()] > 1:
+                label_name = f"{label_name}_{index}"
+            run_name = f"{self._multiline_run_prefix}{metric_name}_{label_name}"
+            run_dir = self.tensorboard_root_dir / run_name
+            writer = self._ensure_multiline_writer(run_dir)
+            if write_count:
+                writer.add_scalar(
+                    f"{name}/count", count, self.global_step,
+                    new_style=True, double_precision=True,
+                )
+            if write_share:
+                share = count / total_count if total_count else 0.
+                writer.add_scalar(
+                    f"{name}/share", share, self.global_step,
+                    new_style=True, double_precision=True,
+                )
+
+
+    @staticmethod
+    def _run_path_component(value: str) -> str:
+        encoded = quote(value, safe="")
+        trimmed = encoded.rstrip(".")
+        return trimmed + "%2E" * (len(encoded) - len(trimmed))
+
+
+    def _ensure_multiline_writer(
+        self,
+        run_dir: Path,
+    ) -> SummaryWriter:
+        writer = self._multiline_writers.get(run_dir)
+        if writer is None:
+            writer = SummaryWriter(
+                log_dir=str(run_dir.resolve()),
+                # TensorBoard needs an initial START event to recognize a later restart.
+                purge_step=self._purge_step if self._purge_step is not None else 0,
+                flush_secs=self.flush_secs,
+            )
+            self._multiline_writers[run_dir] = writer
+        return writer
+
+
+    def _ensure_writer(self) -> SummaryWriter:
         if self.writer is None:
             self.writer = SummaryWriter(
                 log_dir=str(self.tensorboard_log_dir.resolve()),
-                purge_step=purge_step,
+                purge_step=self._purge_step,
                 flush_secs=self.flush_secs,
             )
         return self.writer
@@ -409,12 +538,14 @@ class TensorboardCallback(BaseCallback):
         name: str
     ) -> set[str]:
         
-        return {
+        matches = {
             reduction
             for pattern, reductions in self.step_metrics.items()
             if fnmatchcase(name, pattern)
             for reduction in reductions
         }
+        self._validate_reduction_combination(name, matches)
+        return matches
 
 
     @staticmethod
@@ -459,6 +590,26 @@ class TensorboardCallback(BaseCallback):
                     f"{sorted(unknown)}."
                 )
             
+            cls._validate_reduction_combination(pattern, reduction_set)
             validated[pattern] = reduction_set
 
         return validated
+
+
+    @classmethod
+    def _validate_reduction_combination(
+        cls,
+        name: str,
+        reductions: set[str] | frozenset[str],
+    ) -> None:
+        if "value" in reductions and len(reductions) > 1:
+            raise ValueError(
+                f"Metric {name!r} must use 'value' by itself."
+            )
+        if (
+            "histogram" in reductions
+            and not reductions.isdisjoint(cls._MULTILINE_REDUCTIONS)
+        ):
+            raise ValueError(
+                f"Metric {name!r} cannot combine 'histogram' with 'multiline_count' or 'multiline_share'."
+            )

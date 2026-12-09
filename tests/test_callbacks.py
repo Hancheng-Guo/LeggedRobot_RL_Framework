@@ -18,7 +18,7 @@ from runners.callbacks.adaptive_learning_rate import (
 from runners.base import BaseRunner
 from runners.on_policy import OnPolicyRunner
 from runners.types import RestoreMode
-from utils import RuntimeContext, configure_logging, get_logger
+from utils import DiscreteHistogram, RuntimeContext, configure_logging, get_logger
 
 
 class DummyAlgorithm:
@@ -529,6 +529,138 @@ def test_tensorboard_callback_writes_event_file(tmp_path: Path) -> None:
     assert event_files[0].stat().st_size > 0
 
 
+def test_tensorboard_logs_multiline_and_histograms_for_distinct_metrics(tmp_path: Path) -> None:
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+    from tensorboard.program import TensorBoard
+    from werkzeug.test import Client
+
+    callback = TensorboardCallback(
+        runner=make_runner(),
+        context=make_context(tmp_path),
+        distribution_step_interval=2,
+        stage_index=0,
+        step_metrics={
+            "selection/*": ["multiline_share"],
+            "selection/result": ["multiline_count"],
+            "other/choice": ["multiline_count"],
+            "reward": ["value"],
+            "counts/raw": ["histogram"],
+        },
+    )
+    try:
+        callback._on_step_end({
+            "selection/result": DiscreteHistogram((1, 3), ("left", "right")),
+            "selection/alternative": DiscreteHistogram((2, 0), ("left", "right")),
+            "reward": 2.0,
+            "other/choice": DiscreteHistogram((0, 16_777_217)),
+            "counts/raw": DiscreteHistogram((1,), ("only",)),
+        })
+        callback._on_step_end({
+            "selection/result": DiscreteHistogram((2, 1), ("left", "right")),
+        })
+        callback._on_step_end({})
+        callback._on_step_end({})
+        callback._on_train_end()
+    finally:
+        callback._on_close()
+
+    events = EventAccumulator(str(callback.tensorboard_log_dir)).Reload()
+    assert events.Tags()["histograms"] == ["counts/raw"]
+    assert events.Tags()["scalars"] == ["reward"]
+    assert events.Tags()["tensors"] == []
+    assert events.Scalars("reward")[0].value == pytest.approx(2.)
+
+    board = TensorBoard(server_class=lambda app, flags: Client(app))
+    board.configure(argv=[
+        "tensorboard", "--logdir", str(callback.tensorboard_root_dir), "--load_fast=false",
+        "--reload_task=blocking", "--reload_interval=0",
+    ])
+    client = cast(Client, board._make_server())
+    histograms = client.get("/data/plugin/histograms/tags").get_json()
+    assert set(histograms["stage_000"]) == {"counts/raw"}
+    tags = client.get("/data/plugin/scalars/tags").get_json()
+    expected = {
+        ("stage_000_selection_result_left", "selection/result/count"): [(2, 3), (4, 0)],
+        ("stage_000_selection_result_right", "selection/result/count"): [(2, 4), (4, 0)],
+        ("stage_000_selection_result_left", "selection/result/share"): [(2, 3 / 7), (4, 0)],
+        ("stage_000_selection_result_right", "selection/result/share"): [(2, 4 / 7), (4, 0)],
+        ("stage_000_selection_alternative_left", "selection/alternative/share"): [(2, 1), (4, 0)],
+        ("stage_000_selection_alternative_right", "selection/alternative/share"): [(2, 0), (4, 0)],
+        ("stage_000_other_choice_0", "other/choice/count"): [(2, 0), (4, 0)],
+        ("stage_000_other_choice_1", "other/choice/count"): [(2, 16_777_217), (4, 0)],
+    }
+    assert {(run, tag) for run, metrics in tags.items() for tag in metrics} == {
+        *expected, ("stage_000", "reward"),
+    }
+    for (run, tag), readings in expected.items():
+        payload = client.get(
+            "/data/plugin/scalars/scalars", query_string={"run": run, "tag": tag},
+        ).get_json()
+        assert [(step, value) for _, step, value in payload] == readings
+
+
+@pytest.mark.parametrize(("reductions", "message"), [
+    (["value", "mean"], "must use 'value' by itself"),
+    (["value", "histogram"], "must use 'value' by itself"),
+    (["histogram", "multiline_count"], "cannot combine 'histogram'"),
+    (["histogram", "multiline_share"], "cannot combine 'histogram'"),
+])
+def test_tensorboard_rejects_conflicting_step_metrics(
+    tmp_path: Path, reductions: list[str], message: str,
+) -> None:
+    runner = make_runner()
+    context = make_context(tmp_path)
+    with pytest.raises(ValueError, match=message):
+        TensorboardCallback(runner=runner, context=context, step_metrics={"selection/*": reductions})
+
+    callback = TensorboardCallback(
+        runner=runner, context=context,
+        step_metrics={"selection/*": reductions[:1], "selection/result": reductions[1:]},
+    )
+    try:
+        with pytest.raises(ValueError, match=f"selection/result.*{message}"):
+            callback._on_step_end({"selection/result": DiscreteHistogram((2, 1))})
+    finally:
+        callback._on_close()
+
+
+def test_tensorboard_multiline_purges_candidate_runs_on_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorboard.backend.event_processing.plugin_event_accumulator import EventAccumulator
+    from tensorboard.summary.writer import event_file_writer
+    from tensorboard.util.tensor_util import make_ndarray
+
+    runner = make_runner()
+    context = make_context(tmp_path)
+    options = {
+        "stage_index": 0,
+        "distribution_step_interval": 1,
+        "step_metrics": {"selection": ["multiline_count"]},
+    }
+    callback = TensorboardCallback(runner=runner, context=context, **options)
+    try:
+        for count in (5, 7, 9):
+            callback._on_step_end({"selection": DiscreteHistogram((count,), ("left",))})
+    finally:
+        callback._on_close()
+
+    # TensorBoard reads event files by name, which starts with a whole-second timestamp.
+    original_time = event_file_writer.time.time
+    monkeypatch.setattr(event_file_writer, "time", SimpleNamespace(time=lambda: original_time() + 2))
+    monkeypatch.setattr(tensorboard_module, "launch_tensorboard", lambda *args, **kwargs: "unused")
+    resumed = TensorboardCallback(runner=runner, context=context, **options)
+    try:
+        resumed._on_train_start()
+        resumed._on_train_end()
+    finally:
+        resumed._on_close()
+
+    run_dir = resumed.tensorboard_root_dir / "stage_000_selection_left"
+    readings = EventAccumulator(str(run_dir)).Reload().Tensors("selection/count")
+    assert [(event.step, make_ndarray(event.tensor_proto).item()) for event in readings] == [(1, 5)]
+
+
 def test_tensorboard_validates_max_reload_threads(tmp_path: Path) -> None:
     callback = TensorboardCallback(
         runner=make_runner(),
@@ -567,9 +699,7 @@ def test_tensorboard_callback_writes_stage_event_file(
     assert event_files
 
 
-def test_tensorboard_reduces_configured_vector_metrics(
-    tmp_path: Path,
-) -> None:
+def test_tensorboard_reduces_configured_vector_metrics(tmp_path: Path) -> None:
     class RecordingWriter:
         def __init__(self) -> None:
             self.default_bins = [-10.0, 0.0, 10.0]
@@ -601,7 +731,7 @@ def test_tensorboard_reduces_configured_vector_metrics(
     callback = TensorboardCallback(
         runner=make_runner(),
         context=make_context(tmp_path),
-        histogram_step_interval=2,
+        distribution_step_interval=2,
         step_metrics={
             "reward": ["value"],
             "episode_length": ["value"],
@@ -636,7 +766,7 @@ def test_tensorboard_reduces_configured_vector_metrics(
     assert int(accumulator.num.item()) == 4
 
     callback._on_step_end(info)
-    assert writer.histograms == ["action/action/distribution"]
+    assert writer.histograms == ["action/action"]
     histogram = writer.histogram_values[0]
     assert histogram["min"] == pytest.approx(-1.0)
     assert histogram["max"] == pytest.approx(5.0)

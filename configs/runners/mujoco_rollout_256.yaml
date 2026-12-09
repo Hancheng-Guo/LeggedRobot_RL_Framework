@@ -12,7 +12,7 @@ callbacks:
   - logging
   - tensorboard:
       step_log_interval: 10
-      histogram_step_interval: 10000
+      distribution_step_interval: 10000
       initial_load_timeout: 1200
       max_reload_threads: 4
       step_metrics:
@@ -20,9 +20,10 @@ callbacks:
         "reward/*": [mean]
         "termination/*": [mean]
         "command/*": [histogram]
-        "randomization/terrain/category": [histogram]
-        "randomization/terrain/difficulty": [histogram]
-        "curriculum/*": [histogram]
+        "randomization/terrain/category": [multiline_count]
+        "randomization/terrain/difficulty": [multiline_count]
+        "curriculum/*/learning_progress": [histogram]
+        "curriculum/*/probabilities": [histogram]
         "curriculum/*/coverage": [value]
         "curriculum/*/valid_cell_count": [value]
         "curriculum/*/num_cells": [value]

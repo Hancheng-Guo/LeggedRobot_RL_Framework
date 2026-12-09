@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+from tensorboard.util.tensor_util import make_ndarray
 
 from envs.tasks.locomotion import LocomotionTaskLogic
 from envs.tasks.managers.curriculum.terms.reward import BaseLpacReward
@@ -134,7 +135,7 @@ def reset(task, backend, env_ids=None):
 
 
 @pytest.mark.parametrize("runner_config", ["mujoco_rollout_256.yaml", "isaac_rollout_64.yaml"])
-def test_terrain_assignment_axes_are_logged_as_discrete_histograms(
+def test_terrain_assignment_axes_log_multiline_window_counts(
     runtime_context, model_context, tmp_path, monkeypatch, runner_config,
 ):
     context = replace(runtime_context, save_dir=tmp_path)
@@ -145,14 +146,23 @@ def test_terrain_assignment_axes_are_logged_as_discrete_histograms(
 
     config = load_yaml(Path(__file__).parents[1] / "configs" / "runners" / runner_config)
     options = next(entry["tensorboard"] for entry in config["callbacks"] if "tensorboard" in entry)
-    callback = TensorboardCallback(runner=Mock(), context=context, **(options | {"step_log_interval": 1}))
+    callback = TensorboardCallback(
+        runner=Mock(), context=context, stage_index=0,
+        **(options | {"distribution_step_interval": 3, "step_log_interval": 1}),
+    )
     prefix = "randomization/terrain"
     try:
         reset(task, backend)
         first_metrics = task.collect_metrics()
-        assert first_metrics[f"{prefix}/category"] == DiscreteHistogram((1, 1, 1))
-        assert first_metrics[f"{prefix}/difficulty"] == DiscreteHistogram((2, 1))
-        callback._on_step_end(first_metrics)
+        assert first_metrics[f"{prefix}/category"] == DiscreteHistogram(
+            (1, 1, 1), ("plane", "slope", "rough"),
+        )
+        assert first_metrics[f"{prefix}/difficulty"] == DiscreteHistogram((2, 1), ("0.25", "1.0"))
+        callback._on_step_end(first_metrics | {
+            "curriculum/locomotion/coverage": 0.5,
+            "curriculum/locomotion/learning_progress": torch.tensor([0.3, 0.6]),
+            "curriculum/locomotion/probabilities": torch.tensor([0.25, 0.75]),
+        })
 
         selected[0] = ("rough", .25)
         reset(task, backend, torch.tensor([0, 2]))
@@ -169,16 +179,42 @@ def test_terrain_assignment_axes_are_logged_as_discrete_histograms(
         assert metrics[f"{prefix}/category/slope"] == pytest.approx(.4)
         assert metrics[f"{prefix}/difficulty/0.25"] == pytest.approx(.6)
         callback._on_step_end(metrics)
+
+        for _ in range(3):
+            callback._on_step_end(task.collect_metrics())
+
+        task.set_training_mode(True)
+        selected[1] = ("plane", 1.)
+        reset(task, backend, env_ids)
+        callback._on_step_end(task.collect_metrics())
+        for _ in range(2):
+            callback._on_step_end(task.collect_metrics())
+
+        reset(task, backend, env_ids)
+        callback._on_step_end(task.collect_metrics())
         callback._on_train_end()
     finally:
         callback._on_close()
 
     events = EventAccumulator(str(callback.tensorboard_log_dir)).Reload()
-    categories = events.Histograms(f"{prefix}/category/distribution")[0].histogram_value
-    difficulties = events.Histograms(f"{prefix}/difficulty/distribution")[0].histogram_value
-    assert categories.num == difficulties.num == 5
-    assert categories.bucket == [0, 1, 2, 2]
-    assert difficulties.bucket == [0, 3, 2]
+    assert set(events.Tags()["histograms"]) == {
+        "curriculum/locomotion/learning_progress", "curriculum/locomotion/probabilities",
+    }
+    assert events.Scalars("curriculum/locomotion/coverage")[0].value == pytest.approx(0.5)
+    assert events.Tags()["tensors"] == []
+    expected_counts = {
+        "category": {"plane": [1, 0, 1], "slope": [2, 0, 0], "rough": [2, 0, 0]},
+        "difficulty": {"0.25": [3, 0, 0], "1.0": [2, 0, 1]},
+    }
+    for axis, candidates in expected_counts.items():
+        for label, counts in candidates.items():
+            run_dir = callback.tensorboard_root_dir / f"stage_000_randomization_terrain_{axis}_{label}"
+            series = EventAccumulator(str(run_dir)).Reload()
+            tag = f"{prefix}/{axis}/count"
+            assert series.Tags()["tensors"] == [tag]
+            readings = series.Tensors(tag)
+            assert [event.step for event in readings] == [3, 6, 9]
+            assert [make_ndarray(event.tensor_proto).item() for event in readings] == counts
 
 
 def test_fixed_plane_metrics_count_only_committed_training_resets(runtime_context, model_context):
@@ -195,8 +231,8 @@ def test_fixed_plane_metrics_count_only_committed_training_resets(runtime_contex
         "assignment_count": 1,
         "category/plane": 1.,
         "difficulty/0.25": 1.,
-        "category": DiscreteHistogram((1,)),
-        "difficulty": DiscreteHistogram((1,)),
+        "category": DiscreteHistogram((1,), ("plane",)),
+        "difficulty": DiscreteHistogram((1,), ("0.25",)),
     }
     term.commit_simulator_reset(env_ids)
     reset(task, backend, torch.empty(0, dtype=torch.long))

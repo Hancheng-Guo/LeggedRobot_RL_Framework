@@ -1180,9 +1180,12 @@ class TerrainRandomizationTerm(BaseRandomizationTerm):
             totals = tuple(counts.values())
             previous_totals = self._reported_assignment_counts[axis]
             if totals != previous_totals:
-                metrics[axis] = DiscreteHistogram(tuple(
-                    total - previous for total, previous in zip(totals, previous_totals)
-                ))
+                metrics[axis] = DiscreteHistogram(
+                    counts=tuple(
+                        total - previous for total, previous in zip(totals, previous_totals)
+                    ),
+                    labels=tuple(str(label) for label in counts),
+                )
                 self._reported_assignment_counts[axis] = totals
         return metrics
 

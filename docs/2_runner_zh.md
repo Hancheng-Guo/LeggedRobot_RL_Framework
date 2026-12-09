@@ -38,7 +38,7 @@ callbacks:
 - tensorboard:
     log_dir: tensorboard
     step_log_interval: 10
-    histogram_step_interval: 10000
+    distribution_step_interval: 10000
     flush_secs: 10
     initial_load_timeout: 600.0
     max_reload_threads: 4
@@ -51,7 +51,23 @@ callbacks:
 
 step_metrics 的键可以是指标全名或通配模式。记录标量（包括只有一个元素的张量）用 `value`；对于逐环境张量，选用 `mean`、`std`、`min`、`max` 或 `histogram`。例如要比较各环境的跟踪表现，可以把 `"reward/*": [mean]` 改为 `"reward/*": [mean, std]`，在 TensorBoard 中同时观察均值和离散程度。
 
-启用 terrain randomization 时，项目的 MuJoCo 和 Isaac Sim runner 配置会在 TensorBoard 的 Histograms 中同时记录 `randomization/terrain/category/distribution` 和 `randomization/terrain/difficulty/distribution`。两张图的横轴都是各自 `params.values` 中从 0 开始的候选编号，每个直方图区间统计该段内成功重置的训练环境。如需在 Scalars 中查看累计占比和样本数，可在 `step_metrics` 中为 `randomization/terrain/category/*`、`randomization/terrain/difficulty/*` 和 `randomization/terrain/assignment_count` 配置 `[value]`。
+同一指标匹配到的规则会合并。`value` 必须单独使用。`multiline_count` 和 `multiline_share` 可以同时配置，两者均与 `histogram` 互斥。直方图沿用完整指标名，例如 `curriculum/locomotion/learning_progress`。
+
+对于地形类别、难度等按候选计数的离散指标，`multiline_count` 在 **Scalars** 中生成 `/count` 次数图，`multiline_share` 生成 `/share` 占比图。占比等于候选次数除以同一窗口内所有候选的总次数。MuJoCo 和 Isaac Sim runner 默认启用次数图：
+
+```yaml
+step_metrics:
+  "randomization/terrain/category": [multiline_count]
+  "randomization/terrain/difficulty": [multiline_count]
+```
+
+子 run 以 `母run名_指标名_候选值` 命名，例如 `stage_000_randomization_terrain_category_plane`。同一指标的子 run 共用图名，各显示一条线。配置 `[multiline_count, multiline_share]` 可以同时查看两张图。
+
+横轴是训练步数。`distribution_step_interval` 同时设置直方图和多折线的统计窗口，MuJoCo 示例使用 1000 步。多折线从收到候选数据后开始，只在训练步数达到窗口长度的整数倍时写点。空窗口的次数和占比都记为 `0`，训练在窗口中途结束时该窗口不出点。直方图在正常结束时仍会补写最后一段。
+
+训练结束后，可用 `python -m tools.launch_tensorboard` 打开已有记录。
+
+如需按直方图查看分布，可以把该指标的配置改为 `[histogram]`。如需查看累计占比和样本数，可在 `step_metrics` 中为 `randomization/terrain/category/*`、`randomization/terrain/difficulty/*` 和 `randomization/terrain/assignment_count` 配置 `[value]`。
 
 自适应学习率的 monitor 需匹配一个支持的指标：`rollout/approx_kl`、`rollout/clip_fraction` 或 `rollout/entropy`。以示例 Runner 的 approx_kl 为例，窗口均值超过上限时学习率乘以 factor，低于下限时除以 factor。两个边界须递增，factor 须在 0 与 1 之间。
 

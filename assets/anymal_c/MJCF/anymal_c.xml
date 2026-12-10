@@ -1,7 +1,7 @@
 <mujoco model="anymal_c">
   <compiler angle="radian" meshdir="assets" texturedir="assets" autolimits="true"/>
 
-  <option cone="elliptic" impratio="100"/>
+  <option cone="elliptic" impratio="100" ccd_iterations="40"/>
 
   <default>
     <material specular="0" shininess="0.25"/>

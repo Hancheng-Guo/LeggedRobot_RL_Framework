@@ -156,9 +156,15 @@ def test_filters_from_different_managers_compose(runtime_context):
         return {name: value[mask] for name, value in starts.items()}
 
     first = contribution({"x": ContinuousDimensionConfig(-1., 1., 2)}, filters=(positive,))
-    second = contribution({"choice": DiscreteDimensionConfig((0., 1., 2.))}, filters=(exclude_middle,))
+    second = contribution({
+        "choice": DiscreteDimensionConfig((2., 1., 0.), ("third", "second", "first")),
+    }, filters=(exclude_middle,))
     result = build(runtime_context, first, second)["course"]
-    torch.testing.assert_close(result.cell_starts, torch.tensor([[0., 0.], [0., 2.]]))
+    torch.testing.assert_close(result.cell_starts, torch.tensor([[0., 2.], [0., 0.]]))
+    assert result.axes["x"].labels == ("[-1,0]", "[0,1]")
+    assert result.axes["x"].cell_bins.tolist() == [1, 1]
+    assert result.axes["choice"].labels == ("third", "second", "first")
+    assert result.axes["choice"].cell_bins.tolist() == [0, 2]
 
 
 def test_filters_cannot_desynchronize_manager_columns(runtime_context):

@@ -8,7 +8,7 @@ from .types import CurriculumSpaceConfigs
 from .spaces import build_curriculum_spaces
 from envs.simulators.utils import ModelContext
 from envs.tasks.utils import StateManager
-from utils import RuntimeContext
+from utils import MultilineValues, RuntimeContext
 
 
 class CurriculumManager(StateManager):
@@ -146,8 +146,8 @@ class CurriculumManager(StateManager):
         return info
 
 
-    def collect_metrics(self) -> dict[str, torch.Tensor]:
-        info: dict[str, torch.Tensor] = {}
+    def collect_metrics(self) -> dict[str, torch.Tensor | MultilineValues]:
+        info: dict[str, torch.Tensor | MultilineValues] = {}
         for name, term in self.terms.items():
             info.update({
                 f"curriculum/{name}/{key}": value

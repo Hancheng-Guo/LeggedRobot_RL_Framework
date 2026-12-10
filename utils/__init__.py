@@ -25,7 +25,12 @@ from .logging import (
     get_logger,
 )
 from .matching import resolve_metric_name
-from .metrics import DiscreteHistogram, scalar_metrics, scalar_value
+from .metrics import (
+    DiscreteHistogram,
+    MultilineValues,
+    scalar_metrics,
+    scalar_value,
+)
 from .param import update_attributes
 from .path import fill_path, fill_paths
 from .run_directory import select_run_dir
@@ -63,6 +68,7 @@ __all__ = (
     "resolve_metric_name",
 
     "DiscreteHistogram",
+    "MultilineValues",
     "scalar_metrics",
     "scalar_value",
 

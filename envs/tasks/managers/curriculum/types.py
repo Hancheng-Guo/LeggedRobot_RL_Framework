@@ -14,8 +14,9 @@ class ContinuousDimensionConfig:
 
 @dataclass(frozen=True)
 class DiscreteDimensionConfig:
-    # Consumers own the mapping from numeric choices to domain-specific labels.
+    # Providers may name numeric choices for diagnostics.
     values: tuple[float, ...]
+    labels: tuple[str, ...] | None = None
 
 
 CurriculumDimensionConfig = ContinuousDimensionConfig | DiscreteDimensionConfig
@@ -37,6 +38,14 @@ CurriculumSpaceConfigs = dict[str, CurriculumSpaceConfig]
 
 
 @dataclass(frozen=True)
+class CurriculumAxis:
+    """Display labels and one bin index for each joint cell."""
+
+    labels: tuple[str, ...]
+    cell_bins: torch.Tensor
+
+
+@dataclass(frozen=True)
 class CurriculumSpace:
     """Joint candidate intervals built from manager-owned descriptions."""
     dimension_names: tuple[str, ...]
@@ -46,6 +55,7 @@ class CurriculumSpace:
     # Opaque source configuration participates in checkpoint compatibility checks.
     source_config: dict[str, Any] = field(default_factory=dict)
     persistent_assignments: bool = False
+    axes: dict[str, CurriculumAxis] = field(default_factory=dict)
 
 
 class CurriculumSpaceProvider(Protocol):

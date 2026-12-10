@@ -17,6 +17,7 @@ from rl.algorithms import OnPolicyAlgorithm
 from runners import OnPolicyRunner, RestoreMode
 from runners.callbacks import BaseCallback, StageCallback
 from runners.types import TrainStopReason
+from utils import MultilineValues
 
 
 @pytest.fixture(params=[False, True], ids=["lpac", "fast_lpac"])
@@ -62,6 +63,14 @@ def make_manager(request, runtime_context, model_context):
 
 def get_term(manager):
     return cast(BaseLpacReward, next(iter(manager.terms.values())))
+
+
+def assert_same_metric(expected, actual):
+    if isinstance(expected, MultilineValues):
+        assert isinstance(actual, MultilineValues)
+        assert expected.labels == actual.labels
+        expected, actual = expected.values, actual.values
+    torch.testing.assert_close(expected, actual, equal_nan=True)
 
 
 def update(manager, values):
@@ -166,6 +175,9 @@ def test_checkpoint_round_trip_preserves_batches_but_discards_active_episodes(ma
     target = make_manager(normalize_by_episode_steps=normalize)
     warm_up(target)
     update(target, [100.0, 100.0, 100.0])
+    get_term(target).learning_progress[0] += 10
+    get_term(target)._update_probabilities()
+    target.collect_metrics()
     target.load_checkpoint_state_dict(loaded)
     assert_same_checkpoint(state, target.checkpoint_state_dict())
     target_term = get_term(target)
@@ -176,7 +188,7 @@ def test_checkpoint_round_trip_preserves_batches_but_discards_active_episodes(ma
     assert target_term.cell_statistics.sample_count[0] == 1
     assert target_term.cell_statistics.revision.item() == 1
     for name, value in source.collect_metrics().items():
-        torch.testing.assert_close(value, target.collect_metrics()[name])
+        assert_same_metric(value, target.collect_metrics()[name])
 
     # Fresh assignments use restored probabilities, without committing old episodes.
     source_term.load_checkpoint_state_dict(state["terms"][next(iter(source.terms))])
@@ -657,7 +669,7 @@ def assert_same_training_trace(expected, actual):
         for key in ("metrics", "assignments"):
             assert before[key].keys() == after[key].keys()
             for name in before[key]:
-                torch.testing.assert_close(before[key][name], after[key][name], equal_nan=True)
+                assert_same_metric(before[key][name], after[key][name])
         torch.testing.assert_close(before["episode_steps"], after["episode_steps"])
 
 

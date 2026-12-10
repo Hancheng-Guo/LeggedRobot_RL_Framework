@@ -4,8 +4,9 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from tensorboard.program import TensorBoard
 from torch.utils.tensorboard import SummaryWriter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from fnmatch import fnmatchcase
+from glob import escape
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -14,6 +15,7 @@ from .base import BaseCallback
 from runners import BaseRunner
 from utils import (
     DiscreteHistogram,
+    MultilineValues,
     RuntimeContext,
     get_logger,
     scalar_metrics,
@@ -22,6 +24,8 @@ from utils import (
 
 
 logger = get_logger(__name__)
+
+_RUN_PATH_ESCAPES = {codepoint: quote(chr(codepoint), safe="[], ") for codepoint in range(128)}
 
 
 @dataclass
@@ -124,7 +128,8 @@ class _MultilineAccumulator:
 class TensorboardCallback(BaseCallback):
 
     _SERVER_URLS: dict[Path, str] = {}
-    _MULTILINE_REDUCTIONS = frozenset(("multiline_count", "multiline_share"))
+    _MULTILINE_COUNT_REDUCTIONS = frozenset(("multiline_count", "multiline_share"))
+    _MULTILINE_REDUCTIONS = _MULTILINE_COUNT_REDUCTIONS | {"multiline_value"}
     _METRIC_REDUCTIONS = frozenset((
         "value",
         "mean", "std", "min", "max",
@@ -195,6 +200,7 @@ class TensorboardCallback(BaseCallback):
         self.global_iteration = 0
         self._pending_histograms: dict[str, _HistogramAccumulator] = {}
         self._multiline_counts: dict[str, _MultilineAccumulator] = {}
+        self._multiline_values: dict[str, MultilineValues] = {}
         self.tensorboard_url: str
         self._server_started = False
         self._closed = False
@@ -212,7 +218,7 @@ class TensorboardCallback(BaseCallback):
             self._purge_step = self.global_step + 1
             # Resume each existing series even if no more samples reach that series.
             event_files = self.tensorboard_root_dir.glob(
-                f"{self._multiline_run_prefix}*/events.out.tfevents.*"
+                f"{escape(self._multiline_run_prefix)}*/events.out.tfevents.*"
             )
             for run_dir in {path.parent for path in event_files}:
                 self._ensure_multiline_writer(run_dir).flush()
@@ -279,6 +285,7 @@ class TensorboardCallback(BaseCallback):
         if not self._closed:
             self._pending_histograms.clear()
             self._multiline_counts.clear()
+            self._multiline_values.clear()
             with ExitStack() as cleanup:
                 if self.writer is not None:
                     cleanup.callback(self.writer.close)
@@ -304,8 +311,13 @@ class TensorboardCallback(BaseCallback):
             if not reductions:
                 continue
 
+            if isinstance(value, MultilineValues):
+                if "multiline_value" in reductions:
+                    self._multiline_values[name] = value
+                continue
+
             if isinstance(value, DiscreteHistogram):
-                if not reductions.isdisjoint(self._MULTILINE_REDUCTIONS):
+                if not reductions.isdisjoint(self._MULTILINE_COUNT_REDUCTIONS):
                     self._accumulate_multiline_counts(name, value)
                 elif "histogram" in reductions:
                     self._accumulate_discrete_histogram(name, value)
@@ -459,12 +471,21 @@ class TensorboardCallback(BaseCallback):
 
     def _flush_multiline(self) -> None:
         for name, pending in self._multiline_counts.items():
-            self._write_multiline(name, pending.counts, pending.labels)
+            self._write_multiline_counts(name, pending.counts, pending.labels)
             for index in range(len(pending.counts)):
                 pending.counts[index] = 0
+        for name, snapshot in self._multiline_values.items():
+            writers = self._multiline_writers_for(name, snapshot.labels)
+            for writer, value in zip(
+                writers, snapshot.values.detach().tolist(), strict=True,
+            ):
+                writer.add_scalar(
+                    name, value, self.global_step,
+                    new_style=True, double_precision=True,
+                )
 
 
-    def _write_multiline(
+    def _write_multiline_counts(
         self,
         name: str,
         counts: Sequence[int],
@@ -475,18 +496,10 @@ class TensorboardCallback(BaseCallback):
         write_count = "multiline_count" in reductions
         write_share = "multiline_share" in reductions
         total_count = sum(counts) if write_share else 0
-        # Reserve underscores for separators between the run, metric and candidate.
-        metric_name = self._run_path_component(name).replace("_", "%5F").replace("%2F", "_")
         if labels is None:
             labels = tuple(str(index) for index in range(len(counts)))
-        duplicate_labels = Counter(label.casefold() for label in labels)
-        for index, (label, count) in enumerate(zip(labels, counts, strict=True)):
-            label_name = self._run_path_component(label).replace("_", "%5F")
-            if duplicate_labels[label.casefold()] > 1:
-                label_name = f"{label_name}_{index}"
-            run_name = f"{self._multiline_run_prefix}{metric_name}_{label_name}"
-            run_dir = self.tensorboard_root_dir / run_name
-            writer = self._ensure_multiline_writer(run_dir)
+        writers = self._multiline_writers_for(name, labels)
+        for writer, count in zip(writers, counts, strict=True):
             if write_count:
                 writer.add_scalar(
                     f"{name}/count", count, self.global_step,
@@ -500,11 +513,27 @@ class TensorboardCallback(BaseCallback):
                 )
 
 
+    def _multiline_writers_for(
+        self,
+        name: str,
+        labels: tuple[str, ...],
+    ) -> Iterator[SummaryWriter]:
+        metric_name = self._run_path_component(name).replace("%2F", "_")
+        duplicate_labels = Counter(label.casefold() for label in labels)
+        for index, label in enumerate(labels):
+            label_name = self._run_path_component(label)
+            if duplicate_labels[label.casefold()] > 1:
+                label_name = f"{label_name}@{index}"
+            run_name = f"{self._multiline_run_prefix}{metric_name}_{label_name}"
+            yield self._ensure_multiline_writer(self.tensorboard_root_dir / run_name)
+
+
     @staticmethod
     def _run_path_component(value: str) -> str:
-        encoded = quote(value, safe="")
-        trimmed = encoded.rstrip(".")
-        return trimmed + "%2E" * (len(encoded) - len(trimmed))
+        encoded = value.translate(_RUN_PATH_ESCAPES)
+        trimmed = encoded.rstrip(". ")
+        suffix = encoded[len(trimmed):].replace(".", "%2E").replace(" ", "%20")
+        return trimmed + suffix
 
 
     def _ensure_multiline_writer(
@@ -602,14 +631,24 @@ class TensorboardCallback(BaseCallback):
         name: str,
         reductions: set[str] | frozenset[str],
     ) -> None:
+
         if "value" in reductions and len(reductions) > 1:
             raise ValueError(
                 f"Metric {name!r} must use 'value' by itself."
             )
+
         if (
             "histogram" in reductions
             and not reductions.isdisjoint(cls._MULTILINE_REDUCTIONS)
         ):
             raise ValueError(
-                f"Metric {name!r} cannot combine 'histogram' with 'multiline_count' or 'multiline_share'."
+                f"Metric {name!r} cannot combine 'histogram' with a multiline reduction."
+            )
+
+        if (
+            "multiline_value" in reductions
+            and not reductions.isdisjoint(cls._MULTILINE_COUNT_REDUCTIONS)
+        ):
+            raise ValueError(
+                f"Metric {name!r} cannot combine 'multiline_value' with count reductions."
             )

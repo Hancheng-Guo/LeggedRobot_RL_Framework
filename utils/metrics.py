@@ -19,6 +19,20 @@ class DiscreteHistogram:
             )
 
 
+@dataclass(frozen=True)
+class MultilineValues:
+    """A snapshot of labeled scalar values ready to plot together."""
+
+    values: torch.Tensor
+    labels: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if self.values.shape != (len(self.labels),):
+            raise ValueError(
+                "Multiline labels must match the number of values."
+            )
+
+
 def scalar_metrics(info: Mapping[str, Any]) -> dict[str, float]:
     """Return numeric scalar entries and ignore structured diagnostics."""
 

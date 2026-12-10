@@ -5,7 +5,7 @@ from typing import Any
 
 from envs.simulators.utils import ModelContext
 from envs.tasks.utils import StateOwner
-from utils import RuntimeContext
+from utils import MultilineValues, RuntimeContext
 
 
 class BaseCurriculumTerm(StateOwner, ABC):
@@ -37,7 +37,7 @@ class BaseCurriculumTerm(StateOwner, ABC):
         raise NotImplementedError
 
 
-    def collect_metrics(self) -> dict[str, torch.Tensor]:
+    def collect_metrics(self) -> dict[str, torch.Tensor | MultilineValues]:
         return {}
 
 

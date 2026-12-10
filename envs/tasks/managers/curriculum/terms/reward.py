@@ -11,7 +11,8 @@ from typing import ClassVar
 from .base import BaseCurriculumTerm
 from .registry import register_curriculum
 from ..types import CurriculumSpace
-from envs.tasks.utils import StateOwner
+from .....tasks.utils import StateOwner
+from utils import MultilineValues
 
 
 @dataclass
@@ -187,7 +188,8 @@ class BaseLpacReward(RewardCurriculum, ABC):
         "sampling_rng": "_sampling_generator",
     }
     RESET_STATE_FIELDS = (
-        "episode_reward_sum", "episode_step_count", "_restored_assignments", "_cell_metrics",
+        "episode_reward_sum", "episode_step_count", "_restored_assignments",
+        "_cell_metrics", "_axis_probability_metrics",
     )
     CHECKPOINT_STATE_FIELDS = {
         "sampling_seed": "sampling_seed",
@@ -231,6 +233,7 @@ class BaseLpacReward(RewardCurriculum, ABC):
         self.last_reward_mean = torch.full_like(buffer.reward_sum, torch.nan)
         self.learning_progress = torch.zeros_like(buffer.reward_sum)
         self.probabilities = self._calculate_probabilities()
+        self._axis_probability_metrics: dict[str, MultilineValues] | None = None
         self.episode_reward_sum = torch.zeros(
             self.num_envs, dtype=self.context.dtype, device=self.context.device,
         )
@@ -345,15 +348,32 @@ class BaseLpacReward(RewardCurriculum, ABC):
         return metrics
 
 
-    def collect_metrics(self) -> dict[str, torch.Tensor]:
+    def collect_metrics(self) -> dict[str, torch.Tensor | MultilineValues]:
         # Return snapshots: later updates must not rewrite old info.
-        return {
+        if self._axis_probability_metrics is None:
+            self._axis_probability_metrics = self._collect_axis_probabilities()
+        metrics: dict[str, torch.Tensor | MultilineValues] = {
             name: value.clone()
             for name, value in self._cell_metrics.items()
-        } | {
+        }
+        metrics.update({
             "learning_progress": self.learning_progress.clone(),
             "probabilities": self.probabilities.clone(),
-        }
+        })
+        metrics.update(self._axis_probability_metrics)
+        return metrics
+
+
+    def _collect_axis_probabilities(self) -> dict[str, MultilineValues]:
+        probabilities = self._get_probabilities()
+        metrics = {}
+        for name, axis in self.space.axes.items():
+            values = probabilities.new_zeros(len(axis.labels))
+            values.scatter_add_(0, axis.cell_bins, probabilities)
+            metrics[f"axes/{name}/probability"] = MultilineValues(
+                values=values, labels=axis.labels,
+            )
+        return metrics
 
 
     def get_metric_names(self) -> set[str]:
@@ -361,6 +381,7 @@ class BaseLpacReward(RewardCurriculum, ABC):
             "coverage", "valid_cell_count", "num_cells", "all_cells_valid",
             "statistics_revision", "reward_mean", "reward_min", "reward_max",
             "reward_std", "learning_progress", "probabilities",
+            *(f"axes/{name}/probability" for name in self.space.axes),
         }
 
 
@@ -539,6 +560,7 @@ class BaseLpacReward(RewardCurriculum, ABC):
             self.episode_reward_sum.zero_()
             self.episode_step_count.zero_()
             self._cell_metrics = self._summarize_cell_statistics()
+            self._axis_probability_metrics = None
 
 
     @abstractmethod
@@ -598,22 +620,23 @@ class BaseLpacReward(RewardCurriculum, ABC):
         return self.probabilities
 
 
-    def _calculate_reward_mean(self) -> torch.Tensor:
+    def _update_probabilities(self) -> None:
+        self.probabilities = self._calculate_probabilities()
+        self._axis_probability_metrics = None
 
+
+    def _calculate_reward_mean(self) -> torch.Tensor:
         buffer = self.buffer
         counts = buffer.sample_count.clamp_min(1).to(self.context.dtype)
         reward_mean = buffer.reward_sum / counts
-
         return reward_mean
 
 
     def _calculate_probabilities(self) -> torch.Tensor:
-
         probabilities = torch.softmax(
             self.learning_progress / self.temperature,
             dim=0,
         )
-
         return (
             (1.0 - self.exploration) * probabilities
             + self.exploration / probabilities.numel()
@@ -649,7 +672,7 @@ class LpacReward(BaseLpacReward):
         )
 
         last_reward_mean.copy_(reward_mean)
-        self.probabilities = self._calculate_probabilities()
+        self._update_probabilities()
         buffer.sample_count.zero_()
         buffer.reward_sum.zero_()
 
@@ -697,6 +720,6 @@ class FastLpacReward(BaseLpacReward):
             )
             last_reward_mean[ready] = reward_mean[ready]
 
-        self.probabilities = self._calculate_probabilities()
+        self._update_probabilities()
         buffer.sample_count[ready] = 0
         buffer.reward_sum[ready] = 0

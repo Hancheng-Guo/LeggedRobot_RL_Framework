@@ -6,7 +6,7 @@ from collections.abc import Collection, Sequence
 
 from .types import (
     ContinuousDimensionConfig, DiscreteDimensionConfig,
-    CurriculumSpace, CurriculumSpaceConfig, CurriculumSpaceConfigs,
+    CurriculumAxis, CurriculumSpace, CurriculumSpaceConfig, CurriculumSpaceConfigs,
     CurriculumDimensionConfig,
 )
 from utils import RuntimeContext
@@ -95,6 +95,15 @@ def _build_space(
     }
     filtered_cell_starts = _filter_cells(name, space, all_starts, intervals)
 
+    sampling_axes = {}
+    for term_name, term_slice in term_slices.items():
+        config = space.dimensions[term_name]
+        for column in range(term_slice.start, term_slice.stop):
+            axis_name = dimension_names[column]
+            sampling_axes[axis_name] = _build_axis(
+                config, axes[column], filtered_cell_starts[:, column], axis_name,
+            )
+
     return CurriculumSpace(
         dimension_names=dimension_names,
         term_slices=term_slices,
@@ -102,6 +111,49 @@ def _build_space(
         cell_interval=cell_interval,
         source_config=space.source_config,
         persistent_assignments=space.persistent_assignments,
+        axes=sampling_axes,
+    )
+
+
+def _build_axis(
+    config: CurriculumDimensionConfig,
+    candidates: torch.Tensor,
+    cell_values: torch.Tensor,
+    name: str,
+) -> CurriculumAxis:
+    """Keep the full axis and map each surviving joint cell to its bin."""
+
+    if isinstance(config, DiscreteDimensionConfig):
+        labels = (
+            tuple(f"{value:g}" for value in config.values)
+            if config.labels is None else config.labels
+        )
+        if len(labels) != len(config.values):
+            raise ValueError(
+                f"Curriculum axis {name!r} needs one label per candidate."
+            )
+    else:
+        width = (
+            float(config.max_value) - float(config.min_value)
+        ) / config.num_cell
+        candidates = torch.unique_consecutive(candidates)
+        labels = tuple(
+            f"{lower:g}" if width == 0 else f"[{lower:g},{lower + width:g}]"
+            for lower in candidates.tolist()
+        )
+
+    sorted_candidates, candidate_order = candidates.sort(stable=True)
+    sorted_bins = torch.searchsorted(
+        sorted_candidates, cell_values.contiguous()
+    )
+    sorted_bins = sorted_bins.clamp_max(candidates.numel() - 1)
+    if not torch.equal(sorted_candidates[sorted_bins], cell_values):
+        raise ValueError(
+            f"A curriculum filter modified candidate values on axis {name!r}."
+        )
+    return CurriculumAxis(
+        labels=labels,
+        cell_bins=candidate_order[sorted_bins],
     )
 
 

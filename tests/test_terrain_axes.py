@@ -67,8 +67,12 @@ def test_both_axes_describe_discrete_spaces_with_the_same_interface():
     assert TerrainDifficultyTerm.get_curriculum_references(difficulty) == {"course"}
     category_space = TerrainCategoryTerm.get_curriculum_space_config("terrain_category", category)["course"]
     difficulty_space = TerrainDifficultyTerm.get_curriculum_space_config("terrain_difficulty", difficulty)["course"]
-    assert category_space.dimensions["terrain_category"] == DiscreteDimensionConfig((0., 1.))
-    assert difficulty_space.dimensions["terrain_difficulty"] == DiscreteDimensionConfig((0., 1., 2.))
+    assert category_space.dimensions["terrain_category"] == DiscreteDimensionConfig(
+        (0., 1.), ("plane", "rough"),
+    )
+    assert difficulty_space.dimensions["terrain_difficulty"] == DiscreteDimensionConfig(
+        (0., 1., 2.), ("0.25", "0.6", "1.0"),
+    )
 
 
 def test_weighted_category_sampling_is_deterministic_and_does_not_consume_rng(runtime_context):

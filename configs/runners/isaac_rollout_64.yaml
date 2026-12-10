@@ -24,6 +24,7 @@ callbacks:
         "randomization/terrain/difficulty": [multiline_count]
         "curriculum/*/learning_progress": [histogram]
         "curriculum/*/probabilities": [histogram]
+        "curriculum/*/axes/*/probability": [multiline_value]
         "curriculum/*/coverage": [value]
         "curriculum/*/valid_cell_count": [value]
         "curriculum/*/num_cells": [value]

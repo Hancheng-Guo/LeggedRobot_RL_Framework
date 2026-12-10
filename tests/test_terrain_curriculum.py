@@ -15,7 +15,7 @@ from envs.tasks.managers.curriculum.terms.reward import BaseLpacReward
 from envs.tasks.managers.randomization.terms.terrain import TerrainRandomizationTerm
 from envs.simulators.terrain import TerrainSpawnGeometry
 from runners.callbacks.tensorboard import TensorboardCallback
-from utils import Component, DiscreteHistogram, load_yaml
+from utils import Component, DiscreteHistogram, MultilineValues, load_yaml
 
 
 class TerrainBackend:
@@ -162,6 +162,9 @@ def test_terrain_assignment_axes_log_multiline_window_counts(
             "curriculum/locomotion/coverage": 0.5,
             "curriculum/locomotion/learning_progress": torch.tensor([0.3, 0.6]),
             "curriculum/locomotion/probabilities": torch.tensor([0.25, 0.75]),
+            "curriculum/locomotion/axes/terrain_category/probability": MultilineValues(
+                values=torch.tensor([0.25, 0.5, 0.25]), labels=("plane", "slope", "rough"),
+            ),
         })
 
         selected[0] = ("rough", .25)
@@ -202,6 +205,13 @@ def test_terrain_assignment_axes_log_multiline_window_counts(
     }
     assert events.Scalars("curriculum/locomotion/coverage")[0].value == pytest.approx(0.5)
     assert events.Tags()["tensors"] == []
+    probability_tag = "curriculum/locomotion/axes/terrain_category/probability"
+    for label, probability in zip(("plane", "slope", "rough"), (0.25, 0.5, 0.25), strict=True):
+        run_name = f"stage_000_curriculum_locomotion_axes_terrain_category_probability_{label}"
+        series = EventAccumulator(str(callback.tensorboard_root_dir / run_name)).Reload()
+        events_for_label = series.Tensors(probability_tag)
+        assert [event.step for event in events_for_label] == [3, 6, 9]
+        assert [make_ndarray(event.tensor_proto).item() for event in events_for_label] == [probability] * 3
     expected_counts = {
         "category": {"plane": [1, 0, 1], "slope": [2, 0, 0], "rough": [2, 0, 0]},
         "difficulty": {"0.25": [3, 0, 0], "1.0": [2, 0, 1]},
@@ -215,6 +225,42 @@ def test_terrain_assignment_axes_log_multiline_window_counts(
             readings = series.Tensors(tag)
             assert [event.step for event in readings] == [3, 6, 9]
             assert [make_ndarray(event.tensor_proto).item() for event in readings] == counts
+
+
+def test_joint_curriculum_reports_marginal_axis_probabilities(runtime_context, model_context):
+    task, _ = make_task(runtime_context, model_context)
+    manager = task.curriculum_manager
+    course = cast(BaseLpacReward, manager.get_term("motion"))
+    category_tag = "curriculum/motion/axes/terrain_category/probability"
+    initial = manager.collect_metrics()[category_tag]
+    assert isinstance(initial, MultilineValues)
+    reset_state = course.capture_reset_state()
+
+    speed, category, difficulty = course.space.cell_starts.unbind(dim=1)
+    speed_category = speed.new_tensor([[0.30, 0.10, 0.05], [0.10, 0.25, 0.20]])
+    difficulty_weights = speed.new_tensor([0.75, 0.25])
+    cell_weights = speed_category[(speed + 1).long(), category.long()] * difficulty_weights[difficulty.long()]
+    course.learning_progress.copy_(cell_weights.log() * course.temperature)
+    course._update_probabilities()
+
+    metrics = manager.collect_metrics()
+    for axis_name, labels, expected in (
+        ("speed", ("[-1,0]", "[0,1]"), [0.45, 0.55]),
+        ("terrain_category", ("plane", "slope", "rough"), [0.40, 0.35, 0.25]),
+        ("terrain_difficulty", ("0.25", "1.0"), [0.75, 0.25]),
+    ):
+        tag = f"curriculum/motion/axes/{axis_name}/probability"
+        snapshot = metrics[tag]
+        assert isinstance(snapshot, MultilineValues)
+        assert snapshot.labels == labels
+        expected_values = speed.new_tensor(expected) * (1 - course.exploration)
+        expected_values += course.exploration / len(labels)
+        torch.testing.assert_close(snapshot.values, expected_values)
+        assert tag in manager.get_metric_names()
+
+    reset_state.restore()
+    assert manager.collect_metrics()[category_tag] is initial
+    torch.testing.assert_close(initial.values, speed.new_full((3,), 1 / 3))
 
 
 def test_fixed_plane_metrics_count_only_committed_training_resets(runtime_context, model_context):

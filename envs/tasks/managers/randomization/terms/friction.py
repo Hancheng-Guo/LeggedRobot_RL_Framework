@@ -122,7 +122,8 @@ class FrictionRandomizationTerm(BaseRandomizationTerm):
             config.curriculum: CurriculumSpaceConfig(
                 dimensions={
                     name: DiscreteDimensionConfig(
-                        tuple(float(i) for i in range(len(config.factors)))
+                        values=tuple(float(i) for i in range(len(config.factors))),
+                        labels=tuple(str(factor) for factor in config.factors),
                 )},
                 persistent_assignments=True,
         )}

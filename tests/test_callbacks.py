@@ -18,7 +18,7 @@ from runners.callbacks.adaptive_learning_rate import (
 from runners.base import BaseRunner
 from runners.on_policy import OnPolicyRunner
 from runners.types import RestoreMode
-from utils import DiscreteHistogram, RuntimeContext, configure_logging, get_logger
+from utils import DiscreteHistogram, MultilineValues, RuntimeContext, configure_logging, get_logger
 
 
 class DummyAlgorithm:
@@ -543,6 +543,7 @@ def test_tensorboard_logs_multiline_and_histograms_for_distinct_metrics(tmp_path
             "selection/*": ["multiline_share"],
             "selection/result": ["multiline_count"],
             "other/choice": ["multiline_count"],
+            "axis_values*": ["multiline_value"],
             "reward": ["value"],
             "counts/raw": ["histogram"],
         },
@@ -554,9 +555,11 @@ def test_tensorboard_logs_multiline_and_histograms_for_distinct_metrics(tmp_path
             "reward": 2.0,
             "other/choice": DiscreteHistogram((0, 16_777_217)),
             "counts/raw": DiscreteHistogram((1,), ("only",)),
+            "axis_values[0]": MultilineValues(torch.tensor([1.25, -0.5]), ("[0,0.25]", "右侧 ~～ 区间 ")),
         })
         callback._on_step_end({
             "selection/result": DiscreteHistogram((2, 1), ("left", "right")),
+            "axis_values[0]": MultilineValues(torch.tensor([2.5, -0.25]), ("[0,0.25]", "右侧 ~～ 区间 ")),
         })
         callback._on_step_end({})
         callback._on_step_end({})
@@ -588,6 +591,8 @@ def test_tensorboard_logs_multiline_and_histograms_for_distinct_metrics(tmp_path
         ("stage_000_selection_alternative_right", "selection/alternative/share"): [(2, 0), (4, 0)],
         ("stage_000_other_choice_0", "other/choice/count"): [(2, 0), (4, 0)],
         ("stage_000_other_choice_1", "other/choice/count"): [(2, 16_777_217), (4, 0)],
+        ("stage_000_axis_values[0]_[0,0.25]", "axis_values[0]"): [(2, 2.5), (4, 2.5)],
+        ("stage_000_axis_values[0]_右侧 ~～ 区间%20", "axis_values[0]"): [(2, -0.25), (4, -0.25)],
     }
     assert {(run, tag) for run, metrics in tags.items() for tag in metrics} == {
         *expected, ("stage_000", "reward"),
@@ -604,6 +609,8 @@ def test_tensorboard_logs_multiline_and_histograms_for_distinct_metrics(tmp_path
     (["value", "histogram"], "must use 'value' by itself"),
     (["histogram", "multiline_count"], "cannot combine 'histogram'"),
     (["histogram", "multiline_share"], "cannot combine 'histogram'"),
+    (["histogram", "multiline_value"], "cannot combine 'histogram'"),
+    (["multiline_count", "multiline_value"], "cannot combine 'multiline_value'"),
 ])
 def test_tensorboard_rejects_conflicting_step_metrics(
     tmp_path: Path, reductions: list[str], message: str,
@@ -632,9 +639,8 @@ def test_tensorboard_multiline_purges_candidate_runs_on_resume(
     from tensorboard.util.tensor_util import make_ndarray
 
     runner = make_runner()
-    context = make_context(tmp_path)
+    context = make_context(tmp_path / "run [1]")
     options = {
-        "stage_index": 0,
         "distribution_step_interval": 1,
         "step_metrics": {"selection": ["multiline_count"]},
     }
@@ -656,7 +662,7 @@ def test_tensorboard_multiline_purges_candidate_runs_on_resume(
     finally:
         resumed._on_close()
 
-    run_dir = resumed.tensorboard_root_dir / "stage_000_selection_left"
+    run_dir = resumed.tensorboard_root_dir / "run [1]_selection_left"
     readings = EventAccumulator(str(run_dir)).Reload().Tensors("selection/count")
     assert [(event.step, make_ndarray(event.tensor_proto).item()) for event in readings] == [(1, 5)]
 

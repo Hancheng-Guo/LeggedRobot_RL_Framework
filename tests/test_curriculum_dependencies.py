@@ -222,7 +222,9 @@ def test_evaluation_preserves_statistics_and_probabilities(runtime_context, mode
     manager.set_training_mode(True)
     update(manager)
     manager.finalize_episodes()
-    assert manager.collect_metrics()["curriculum/motion/statistics_revision"] > 0
+    revision = manager.collect_metrics()["curriculum/motion/statistics_revision"]
+    assert isinstance(revision, torch.Tensor)
+    assert revision.item() > 0
 
 
 def test_same_algorithm_instances_have_independent_spaces(runtime_context, model_context):

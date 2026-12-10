@@ -321,6 +321,7 @@ LPAC/FastLPAC 通过 `normalize_by_episode_steps` 决定 episode 结束时如何
 | `reward_std` | 有效 cell 最新评价的总体标准差；只有一个有效 cell 时为 0 |
 | `learning_progress` | 各 cell 的学习进度向量，沿用现有 TensorBoard 直方图记录 |
 | `probabilities` | 各 cell 当前的采样概率向量，按相同 cell 顺序记录为直方图 |
+| `axes/<轴名>/probability` | 该轴上各候选或区间的边际采样概率，可用 `multiline_value` 在同一张图查看 |
 
 初始化时覆盖率为 0，尚无有效 cell 时不导出 `reward_*` 指标，避免用零分或估计值冒充真实结果。有限评价不会因采样窗口清空或新批次尚未完成而失效；若新一批评价为 NaN/Inf，则该 cell 标记为无效。各 cell 使用自己最后一次完成的批次评价，可能来自不同时刻。任务指标在本步 done 环境 reset、cell 结算完成后统一收集，返回值均为独立快照；评估时也会导出冻结的学习进度与采样概率。
 

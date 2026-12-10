@@ -21,6 +21,13 @@ from envs.tasks.managers.curriculum.terms.reward import (
 from utils import load_yaml
 
 
+def tensor_metrics(manager: CurriculumManager) -> dict[str, torch.Tensor]:
+    return {
+        name: value for name, value in manager.collect_metrics().items()
+        if isinstance(value, torch.Tensor)
+    }
+
+
 def make_manager(
     runtime_context,
     model_context,
@@ -577,7 +584,7 @@ def test_curriculum_sampling_metrics_are_collected_after_settlement_as_snapshots
     name = "fast_lpac_reward" if fast else "lpac_reward"
     term = cast(LpacReward | FastLpacReward, manager.get_term(name))
     prefix = f"curriculum/{name}/"
-    initial = manager.collect_metrics()
+    initial = tensor_metrics(manager)
 
     term.buffer.assigned_cell_ids.copy_(torch.tensor([0, 1, 2]))
     reward = torch.tensor([1.0, 2.0, 3.0])
@@ -586,7 +593,7 @@ def test_curriculum_sampling_metrics_are_collected_after_settlement_as_snapshots
         term_rewards={"action_diff_l2": reward}, total_reward=reward,
     ) == {}
     manager.finalize_episodes()
-    settled = manager.collect_metrics()
+    settled = tensor_metrics(manager)
     torch.testing.assert_close(settled[prefix + "learning_progress"], reward)
     torch.testing.assert_close(settled[prefix + "probabilities"], term.probabilities)
     assert {prefix + "learning_progress", prefix + "probabilities"} <= manager.get_metric_names()
@@ -603,12 +610,12 @@ def test_curriculum_sampling_metrics_are_collected_after_settlement_as_snapshots
     torch.testing.assert_close(settled[prefix + "learning_progress"], reward)
 
     # Consumers may modify their snapshot without changing the sampler.
-    current = manager.collect_metrics()
+    current = tensor_metrics(manager)
     probabilities = term.probabilities.clone()
     current[prefix + "probabilities"].zero_()
     torch.testing.assert_close(term.probabilities, probabilities)
     manager.set_training_mode(False)
-    torch.testing.assert_close(manager.collect_metrics()[prefix + "probabilities"], probabilities)
+    torch.testing.assert_close(tensor_metrics(manager)[prefix + "probabilities"], probabilities)
 
 
 @pytest.mark.parametrize("fast", [False, True])
@@ -620,7 +627,7 @@ def test_cell_statistics_require_real_episode_samples_before_becoming_valid(
     term = cast(LpacReward | FastLpacReward, manager.get_term(name))
     term.min_samples_per_cell = 2
     prefix = f"curriculum/{name}/"
-    initial = manager.collect_metrics()
+    initial = tensor_metrics(manager)
     assert initial[prefix + "coverage"].item() == 0
     assert initial[prefix + "valid_cell_count"].item() == 0
     assert initial[prefix + "num_cells"].item() == 3
@@ -628,7 +635,7 @@ def test_cell_statistics_require_real_episode_samples_before_becoming_valid(
     assert prefix + "reward_mean" not in initial
     manager.finalize_episodes()
     manager.resample()
-    assert manager.collect_metrics()[prefix + "statistics_revision"].item() == 0
+    assert tensor_metrics(manager)[prefix + "statistics_revision"].item() == 0
 
     buffer = term.buffer
     buffer.assigned_cell_ids[0] = 0
@@ -640,10 +647,10 @@ def test_cell_statistics_require_real_episode_samples_before_becoming_valid(
         manager.finalize_episodes(torch.tensor([0]))
         manager.resample(torch.tensor([0]))
         if reward[0] == 2.0:
-            assert manager.collect_metrics()[prefix + "coverage"].item() == 0
+            assert tensor_metrics(manager)[prefix + "coverage"].item() == 0
         buffer.assigned_cell_ids[0] = 0
 
-    info = manager.collect_metrics()
+    info = tensor_metrics(manager)
     assert info[prefix + "coverage"].item() == pytest.approx(1 / 3)
     assert info[prefix + "reward_mean"].item() == 3.0
     assert info[prefix + "reward_min"].item() == 3.0
@@ -676,7 +683,7 @@ def test_cell_statistics_exclude_inferred_baselines_and_survive_window_clears(
     manager.finalize_episodes()
     manager.resample()
     scale = 1.0 if normalize else 2.0
-    first = manager.collect_metrics()
+    first = tensor_metrics(manager)
     assert first[prefix + "coverage"].item() == pytest.approx(2 / 3)
     assert first[prefix + "reward_mean"].item() == 3.0 * scale
     assert first[prefix + "reward_min"].item() == 2.0 * scale
@@ -689,7 +696,7 @@ def test_cell_statistics_exclude_inferred_baselines_and_survive_window_clears(
         assert torch.isfinite(term.last_reward_mean[2])
     manager.finalize_episodes()
     manager.resample()
-    assert manager.collect_metrics()[prefix + "statistics_revision"].item() == 1
+    assert tensor_metrics(manager)[prefix + "statistics_revision"].item() == 1
 
     buffer.assigned_cell_ids[0] = 2
     reward = torch.tensor([9.0, 0.0, 0.0])
@@ -699,7 +706,7 @@ def test_cell_statistics_exclude_inferred_baselines_and_survive_window_clears(
     )
     manager.finalize_episodes(torch.tensor([0]))
     manager.resample(torch.tensor([0]))
-    second = manager.collect_metrics()
+    second = tensor_metrics(manager)
     assert second[prefix + "coverage"].item() == 1.0
     assert second[prefix + "all_cells_valid"].item() == 1.0
     assert second[prefix + "statistics_revision"].item() == 2
@@ -729,7 +736,7 @@ def test_cell_statistics_use_equal_cell_weights_and_independent_instances(
     manager.update(raw_term_rewards={}, term_rewards={}, total_reward=torch.tensor([2.0, 4.0, 9.0]))
     manager.finalize_episodes()
     manager.resample()
-    info = manager.collect_metrics()
+    info = tensor_metrics(manager)
     assert info[f"curriculum/{name}/reward_mean"].item() == 6.0
     assert info[f"curriculum/posture/reward_mean"].item() == 4.25
     assert info[f"curriculum/{name}/coverage"].item() == 1.0
@@ -763,7 +770,9 @@ def test_stage_consumes_only_fresh_fully_covered_cell_statistics(
     manager.finalize_episodes(torch.tensor([1, 2]))
     manager.resample(torch.tensor([1, 2]))
     info = manager.collect_metrics()
-    assert info[prefix + "all_cells_valid"].item() == 1.0
+    all_cells_valid = info[prefix + "all_cells_valid"]
+    assert isinstance(all_cells_valid, torch.Tensor)
+    assert all_cells_valid.item() == 1.0
     for _ in range(3):
         callback._on_step_end(info)
     assert list(callback._conditions[0].values) == [3.0]

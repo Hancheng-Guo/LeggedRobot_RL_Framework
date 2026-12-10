@@ -159,7 +159,8 @@ class TerrainDifficultyTerm(StateOwner):
         return {config.curriculum: CurriculumSpaceConfig(
             dimensions={
                 name: DiscreteDimensionConfig(
-                    tuple(float(i) for i in range(len(config.values)))
+                    values=tuple(float(i) for i in range(len(config.values))),
+                    labels=tuple(str(value) for value in config.values),
                 )
             },
             persistent_assignments=True,

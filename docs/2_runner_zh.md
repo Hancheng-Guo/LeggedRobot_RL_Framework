@@ -51,7 +51,7 @@ callbacks:
 
 step_metrics 的键可以是指标全名或通配模式。记录标量（包括只有一个元素的张量）用 `value`；对于逐环境张量，选用 `mean`、`std`、`min`、`max` 或 `histogram`。例如要比较各环境的跟踪表现，可以把 `"reward/*": [mean]` 改为 `"reward/*": [mean, std]`，在 TensorBoard 中同时观察均值和离散程度。
 
-同一指标匹配到的规则会合并。`value` 必须单独使用。`multiline_count` 和 `multiline_share` 可以同时配置，两者均与 `histogram` 互斥。直方图沿用完整指标名，例如 `curriculum/locomotion/learning_progress`。
+同一指标匹配到的规则会合并。`value` 必须单独使用。`multiline_count` 和 `multiline_share` 可以同时配置，`multiline_value` 用于上报已经算好的分组数值。一个指标的多折线与直方图互斥。直方图沿用完整指标名，例如 `curriculum/locomotion/learning_progress`。
 
 对于地形类别、难度等按候选计数的离散指标，`multiline_count` 在 **Scalars** 中生成 `/count` 次数图，`multiline_share` 生成 `/share` 占比图。占比等于候选次数除以同一窗口内所有候选的总次数。MuJoCo 和 Isaac Sim runner 默认启用次数图：
 
@@ -61,9 +61,11 @@ step_metrics:
   "randomization/terrain/difficulty": [multiline_count]
 ```
 
-子 run 以 `母run名_指标名_候选值` 命名，例如 `stage_000_randomization_terrain_category_plane`。同一指标的子 run 共用图名，各显示一条线。配置 `[multiline_count, multiline_share]` 可以同时查看两张图。
+子 run 以 `母run名_指标名_候选值` 命名，例如 `stage_000_randomization_terrain_category_plane`。指标名中的 `/` 在 run 名里显示为 `_`，Unicode 字符、下划线、方括号和中间的空格直接保留。同一指标的子 run 共用图名，各显示一条线。配置 `[multiline_count, multiline_share]` 可以同时查看两张图。
 
-横轴是训练步数。`distribution_step_interval` 同时设置直方图和多折线的统计窗口，MuJoCo 示例使用 1000 步。多折线从收到候选数据后开始，只在训练步数达到窗口长度的整数倍时写点。空窗口的次数和占比都记为 `0`，训练在窗口中途结束时该窗口不出点。直方图在正常结束时仍会补写最后一段。
+横轴是训练步数。`distribution_step_interval` 同时设置直方图和多折线的写入周期。多折线从收到候选数据后开始，只在训练步数达到窗口长度的整数倍时写点。`multiline_count` 和 `multiline_share` 汇总每个窗口的次数，空窗口记 `0`。`multiline_value` 写入边界处最新的一组值，没有新值时沿用上一组。训练在窗口中途结束时，多折线到上一个边界为止，直方图补写末段。
+
+MuJoCo 和 Isaac Sim runner 默认用 `"curriculum/*/axes/*/probability": [multiline_value]` 显示课程各轴的采样概率。例如 `curriculum/locomotion/axes/terrain_category/probability` 中每个地形类别一条线，连续命令轴中每个课程区间一条线，区间标签写成 `[0,0.25]`。
 
 训练结束后，可用 `python -m tools.launch_tensorboard` 打开已有记录。
 

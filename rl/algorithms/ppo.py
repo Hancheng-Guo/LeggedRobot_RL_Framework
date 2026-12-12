@@ -321,6 +321,13 @@ class PPO(OnPolicyAlgorithm):
     ) -> None:
 
         rollout = self.storage.tensors()
+        invalid_rewards = ~torch.isfinite(rollout.rewards)
+        if invalid_rewards.any():
+            positions = invalid_rewards.nonzero(as_tuple=False)
+            raise FloatingPointError(
+                f"PPO rollout contains {positions.shape[0]} non-finite rewards before GAE. "
+                f"First [rollout step, env id] pairs (zero-based): {positions[:8].tolist()}."
+            )
         values = rollout.values
 
         with torch.no_grad():

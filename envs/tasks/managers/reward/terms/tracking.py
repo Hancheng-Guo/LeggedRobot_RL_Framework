@@ -8,6 +8,10 @@ from .utils import command_vector
 from envs.tasks.utils import TaskContext
 
 
+def _log_cosh(value: torch.Tensor) -> torch.Tensor:
+    return torch.logaddexp(value, -value) - math.log(2.0)
+
+
 def _command_target_check(
     command: torch.Tensor,
     reference: torch.Tensor,
@@ -260,7 +264,7 @@ class TrackLinearVelocityXyL2ExpAndLogcosh(_BaseCommandTracking):
         normalized_error = error / self.std
         l2_exp = torch.exp(-torch.sum(normalized_error.square(), dim=-1))
         error_norm = torch.linalg.norm(normalized_error, dim=-1)
-        logcosh = 1.0 - torch.log(torch.cosh(2.0 * error_norm))
+        logcosh = 1.0 - _log_cosh(2.0 * error_norm)
 
         return (1.0 - self.logcosh_weight) * l2_exp + self.logcosh_weight * logcosh
 
@@ -308,7 +312,7 @@ class TrackLinearVelocityXL2ExpAndLogcosh(_BaseCommandTracking):
         normalized_error = error / self.std
         l2_exp = torch.exp(-torch.sum(normalized_error.square(), dim=-1))
         error_norm = torch.linalg.norm(normalized_error, dim=-1)
-        logcosh = 1.0 - torch.log(torch.cosh(2.0 * error_norm))
+        logcosh = 1.0 - _log_cosh(2.0 * error_norm)
 
         return (1.0 - self.logcosh_weight) * l2_exp + self.logcosh_weight * logcosh
 
@@ -356,7 +360,7 @@ class TrackLinearVelocityYL2ExpAndLogcosh(_BaseCommandTracking):
         normalized_error = error / self.std
         l2_exp = torch.exp(-torch.sum(normalized_error.square(), dim=-1))
         error_norm = torch.linalg.norm(normalized_error, dim=-1)
-        logcosh = 1.0 - torch.log(torch.cosh(2.0 * error_norm))
+        logcosh = 1.0 - _log_cosh(2.0 * error_norm)
 
         return (1.0 - self.logcosh_weight) * l2_exp + self.logcosh_weight * logcosh
 
@@ -438,9 +442,7 @@ class TrackAngularVelocityZL2ExpAndLogcosh(_BaseCommandTracking):
         error = velocity - target
         normalized_error = error / self.std
         l2_exp = torch.exp(-normalized_error.square()).squeeze(-1)
-        logcosh = (
-            1.0 - torch.log(torch.cosh(2.0 * normalized_error))
-        ).squeeze(-1)
+        logcosh = 1.0 - _log_cosh(2.0 * normalized_error).squeeze(-1)
         return (1.0 - self.logcosh_weight) * l2_exp + self.logcosh_weight * logcosh
 
 

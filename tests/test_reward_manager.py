@@ -24,8 +24,10 @@ from envs.tasks.managers.reward.terms.joint import (
 )
 from envs.tasks.managers.reward.terms.tracking import (
     TrackAngularVelocityZErrorIntegralL2,
+    TrackAngularVelocityZL2ExpAndLogcosh,
     TrackLinearVelocityXL2Exp,
     TrackLinearVelocityXL2ExpAndLogcosh,
+    TrackLinearVelocityXyL2ExpAndLogcosh,
     TrackLinearVelocityYL2Exp,
     TrackLinearVelocityYL2ExpAndLogcosh,
     TrackLinearVelocityXErrorIntegralL2,
@@ -471,6 +473,37 @@ def test_axis_specific_linear_velocity_rewards(
         reward = term.compute(task_context)
         assert reward.shape == (2,)
         torch.testing.assert_close(reward, term_expected)
+
+
+@pytest.mark.parametrize(
+    ("term_class", "error_scale"),
+    [
+        (TrackLinearVelocityXL2ExpAndLogcosh, 1.0),
+        (TrackLinearVelocityYL2ExpAndLogcosh, 1.0),
+        (TrackLinearVelocityXyL2ExpAndLogcosh, 2.0**0.5),
+        (TrackAngularVelocityZL2ExpAndLogcosh, 1.0),
+    ],
+)
+def test_logcosh_rewards_handle_large_tracking_errors(
+    runtime_context, model_context, term_class, error_scale,
+):
+    errors = torch.tensor([44.75, -60.0])
+    zeros = torch.zeros_like(errors)
+    task_context = make_state_reward_context()
+    task_context.state.base_lin_vel_body = torch.stack((errors, errors, zeros), dim=1)
+    task_context.state.base_ang_vel_body = torch.stack((zeros, zeros, errors), dim=1)
+    for command in task_context.command.values():
+        command.zero_()
+    term = term_class(
+        name=term_class.__name__, context=runtime_context,
+        model_context=model_context, logcosh_weight=0.1,
+    )
+
+    error = errors.double() * error_scale
+    expected = 0.9 * torch.exp(-error.square()) + 0.1 * (
+        1.0 - torch.log(torch.cosh(2.0 * error))
+    )
+    torch.testing.assert_close(term.compute(task_context), expected.float())
 
 
 @pytest.mark.parametrize("std", [0.0, -1.0, float("nan"), float("inf")])

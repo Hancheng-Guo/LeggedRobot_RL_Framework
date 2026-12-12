@@ -1,3 +1,4 @@
+import pytest
 import torch
 from collections.abc import Mapping
 from typing import Any
@@ -217,6 +218,28 @@ def test_ppo_processes_transition_and_returns(
     assert torch.equal(storage.actions[0], output.action)
     assert storage.returns is not None
     assert storage.advantages is not None
+
+
+def test_ppo_reports_nonfinite_rewards_before_gae(runtime_context: RuntimeContext) -> None:
+    algorithm = PPO(runtime_context)
+    algorithm.policy = FakePPOPolicy(context=runtime_context)
+    algorithm.storage = RolloutStorage(context=runtime_context)
+    algorithm.gamma = 0.99
+    algorithm.gae_lambda = 0.95
+    obs = torch.zeros(2, 3)
+    done = torch.zeros(2, dtype=torch.bool)
+    output = algorithm.act(obs)
+    for reward in (torch.tensor([1.0, -torch.inf]), torch.tensor([torch.nan, 1.0])):
+        algorithm.process_transition(
+            obs=obs, policy_output=output, reward=reward,
+            terminated=done, truncated=done, next_obs=obs,
+        )
+
+    with pytest.raises(FloatingPointError, match="2 non-finite rewards before GAE") as error:
+        algorithm.compute_returns(last_obs=obs)
+
+    assert "[[0, 1], [1, 0]]" in str(error.value)
+    assert algorithm.storage.returns is None
 
 
 def test_ppo_update_optimizes_and_reports_metrics(
